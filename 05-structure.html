@@ -1,0 +1,677 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>5 · Routers and project structure</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=JetBrains+Mono:wght@400;600&family=Outfit:wght@600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<header id="topbar"></header>
+<div class="shell">
+<nav class="sidebar" id="sidebar" aria-label="Lessons"></nav>
+<main>
+<article class="content">
+
+<header class="lesson-head">
+  <div class="kicker">Lesson 5 · about 55 minutes</div>
+  <h1>Routers and project structure</h1>
+  <p class="lede">A single <code>server.js</code> is fine for 5 routes and painful at 50. This lesson splits the bookshelf API into small files with one job each. From now on you'll grow this one project, called <code>bookshelf-api</code>, through lesson 10.</p>
+  <div class="learn">
+    <h4>You will learn</h4>
+    <ul><li><code>express.Router()</code> and mounting routers on a path</li><li>The routes → controllers → services layering</li><li>Why <code>app.js</code> and <code>server.js</code> are separate files</li></ul>
+    <ul><li>Configuration with environment variables and <code>.env</code></li><li>ES module imports and exports between your own files</li><li>Nested routers with <code>mergeParams</code></li></ul>
+  </div>
+</header>
+<ul class="toc" id="toc"></ul>
+
+<h2 data-short="The layers">One job per file</h2>
+<p>When every route does everything (reads the request, validates, touches data, picks a status code), changing one thing means reading all of it. The fix most Express projects use is three layers, each with one job:</p>
+<div class="scroll"><table class="tbl">
+  <tr><th>Layer</th><th>Its one job</th><th>Knows about HTTP?</th><th>Example</th></tr>
+  <tr><td><strong>Routes</strong></td><td>Map a method + URL to middleware and a controller function</td><td>Yes (URLs only)</td><td><code>router.get('/:id', getOne)</code></td></tr>
+  <tr><td><strong>Controllers</strong></td><td>Translate HTTP to function calls and back: read <code>req</code>, call a service, choose the status, send <code>res</code></td><td>Yes</td><td><code>res.status(201).json(book)</code></td></tr>
+  <tr><td><strong>Services</strong></td><td>The actual work: business rules and data access</td><td><strong>No</strong>: never touches <code>req</code> or <code>res</code></td><td><code>books.create({ title, author })</code></td></tr>
+</table></div>
+<p>The rule that makes it work: <strong>services never see <code>req</code> or <code>res</code></strong>. They take plain values and return plain values. That's why, in lesson 7, you'll swap the in-memory array for a real database by changing <em>only</em> the service file. Not a single route or controller will change.</p>
+
+<h3>The folder layout</h3>
+<script type="text/plain" class="code" data-lang="txt" data-title="bookshelf-api/">
+bookshelf-api/
+├── package.json
+├── .env                  ← your local settings (never committed to git)
+├── .env.example          ← a template showing which settings exist (committed)
+├── .gitignore
+└── src/
+    ├── server.js         ← entry point: starts listening on a port
+    ├── app.js            ← builds the Express app: middleware + routers
+    ├── config.js         ← reads environment variables in one place
+    ├── routes/
+    │   └── books.routes.js
+    ├── controllers/
+    │   └── books.controller.js
+    ├── services/
+    │   └── books.service.js
+    └── middleware/
+        ├── requestId.js
+        ├── logger.js
+        ├── requireApiKey.js
+        └── notFound.js
+</script>
+
+<h2 data-short="Setup">Create the project</h2>
+<div class="tabs">
+<script type="text/plain" class="code" data-lang="ps" data-tab="PowerShell">
+mkdir bookshelf-api
+cd bookshelf-api
+npm init -y
+npm install express
+
+# Create the folders. -Force means "don't complain if it already exists".
+New-Item -ItemType Directory -Force src/routes, src/controllers, src/services, src/middleware
+</script>
+<script type="text/plain" class="code" data-lang="sh" data-tab="curl">
+mkdir bookshelf-api && cd bookshelf-api
+npm init -y
+npm install express
+
+# Create the folders. -p creates parents and doesn't complain if they exist.
+mkdir -p src/routes src/controllers src/services src/middleware
+</script>
+</div>
+
+<script type="text/plain" class="code" data-lang="json" data-file="package.json">
+{
+  "name": "bookshelf-api",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "node --watch --env-file-if-exists=.env src/server.js",
+    "start": "node --env-file-if-exists=.env src/server.js"
+  },
+  "dependencies": {
+    "express": "^5.3.0"
+  }
+}
+</script>
+<ul class="lines">
+  <li><code>--env-file-if-exists=.env</code><span>Node reads <code>.env</code> and puts each line into <code>process.env</code> before your code runs. No extra package needed. "if-exists" means a server in production, where settings come from the host instead of a file, still starts.</span></li>
+  <li><code>src/server.js</code><span>The entry point now lives in <code>src/</code>, which keeps the project root for configuration files.</span></li>
+</ul>
+
+<h2 data-short="Config">Configuration with environment variables</h2>
+<p>Settings that change between machines (ports, secrets, database paths) don't belong in code. They come from <strong>environment variables</strong>. Locally, you keep them in a <code>.env</code> file:</p>
+<script type="text/plain" class="code" data-lang="env" data-file=".env">
+# Local settings for development. This file is NOT committed to git.
+PORT=3000
+API_KEY=dev-secret-key
+</script>
+<script type="text/plain" class="code" data-lang="env" data-file=".env.example">
+# Copy this file to .env and fill in real values.
+# It IS committed, so teammates know which settings exist.
+PORT=3000
+API_KEY=change-me
+</script>
+<script type="text/plain" class="code" data-lang="txt" data-file=".gitignore">
+node_modules/
+.env
+data/
+</script>
+<p>Then one module reads them, checks them, and exports a tidy object. Everything else imports <code>config</code> instead of reading <code>process.env</code> directly:</p>
+<script type="text/plain" class="code" data-file="src/config.js">
+// ------------------------------------------------------------
+// src/config.js — every setting, read and checked in ONE place.
+// ------------------------------------------------------------
+
+// Read a variable that MUST exist. If it's missing, crash immediately
+// with a clear message, rather than failing mysteriously later when
+// some route finally tries to use it. This is called "failing fast".
+function required(name) {
+  const value = process.env[name];
+  if (!value) {
+    throw new Error(`Missing environment variable ${name}. Copy .env.example to .env and fill it in.`);
+  }
+  return value;
+}
+
+// `export` makes `config` importable from other files:
+//   import { config } from './config.js';
+export const config = {
+  // NODE_ENV is a widely used convention: 'development', 'test' or 'production'.
+  env: process.env.NODE_ENV ?? 'development',
+
+  // Environment variables are always strings, so convert numbers explicitly.
+  port: Number(process.env.PORT ?? 3000),
+
+  apiKey: required('API_KEY'),
+};
+</script>
+
+<h2 data-short="Middleware">The middleware files</h2>
+<p>These are the middleware functions from lesson 4, each in its own file with an <code>export</code> in front. Same code, new home.</p>
+<script type="text/plain" class="code" data-file="src/middleware/requestId.js">
+import { randomUUID } from 'node:crypto';
+
+// Gives every request an id, echoed back in the X-Request-Id header.
+export function requestId(req, res, next) {
+  req.id = req.get('X-Request-Id') || randomUUID();
+  res.set('X-Request-Id', req.id);
+  next();
+}
+</script>
+<script type="text/plain" class="code" data-file="src/middleware/logger.js">
+import { config } from '../config.js';
+
+// One log line per request, written when the response finishes.
+export function logger(req, res, next) {
+  // Automated tests (lesson 10) send hundreds of requests; keep their output clean.
+  if (config.env === 'test') return next();
+
+  const start = performance.now();
+  res.on('finish', () => {
+    const ms = (performance.now() - start).toFixed(1);
+    console.log(`${req.method} ${req.originalUrl} -> ${res.statusCode} (${ms} ms) [${req.id}]`);
+  });
+  next();
+}
+</script>
+<script type="text/plain" class="code" data-file="src/middleware/requireApiKey.js">
+import { config } from '../config.js';
+
+// Write routes require the X-API-Key header. Replaced by real logins in lesson 8.
+export function requireApiKey(req, res, next) {
+  if (req.get('X-API-Key') !== config.apiKey) {
+    return res.status(401).json({ error: 'A valid X-API-Key header is required' });
+  }
+  next();
+}
+</script>
+<script type="text/plain" class="code" data-file="src/middleware/notFound.js">
+// Registered after all routes: anything that reaches it matched nothing.
+export function notFound(req, res) {
+  res.status(404).json({ error: `Cannot ${req.method} ${req.originalUrl}` });
+}
+</script>
+
+<h2 data-short="Service">The service: data and rules, no HTTP</h2>
+<script type="text/plain" class="code" data-file="src/services/books.service.js">
+// ------------------------------------------------------------
+// src/services/books.service.js
+// The ONLY file that knows where books are stored.
+// Every function takes plain values and returns plain values.
+// No req, no res, no status codes: this file doesn't know HTTP exists.
+// ------------------------------------------------------------
+
+// Module-level variables are private to this file: other files can only
+// reach the data through the exported functions below. That's on purpose.
+const books = [
+  { id: 1, title: 'The Hobbit', author: 'J.R.R. Tolkien', year: 1937, genre: 'fantasy' },
+  { id: 2, title: 'Dune', author: 'Frank Herbert', year: 1965, genre: 'sci-fi' },
+  { id: 3, title: 'Pride and Prejudice', author: 'Jane Austen', year: 1813, genre: 'classic' },
+];
+let nextId = 4;
+
+// List books, optionally filtered. `filters` is a plain object:
+//   { genre: 'sci-fi', author: 'guin', minYear: 1960, q: 'dark' }
+// minYear arrives as a NUMBER: converting strings is the controller's job.
+export function list({ genre, author, minYear, q } = {}) {
+  let results = books;
+  if (genre) results = results.filter((b) => b.genre === genre);
+  if (author) results = results.filter((b) => b.author.toLowerCase().includes(author.toLowerCase()));
+  if (minYear !== undefined) results = results.filter((b) => b.year >= minYear);
+  if (q) results = results.filter((b) => b.title.toLowerCase().includes(q.toLowerCase()));
+  return results;
+}
+
+// Returns the book, or null when there's no such id.
+// Returning null (not sending a 404!) leaves the HTTP decision to the controller.
+export function getById(id) {
+  return books.find((b) => b.id === id) ?? null;
+}
+
+// Expects data that has ALREADY been validated.
+export function create(data) {
+  const book = { id: nextId++, ...data };
+  books.push(book);
+  return book;
+}
+
+// Returns the updated book, or null if it doesn't exist.
+export function update(id, changes) {
+  const book = getById(id);
+  if (!book) return null;
+  Object.assign(book, changes); // copy the changed fields onto the stored object
+  return book;
+}
+
+// Returns true if something was deleted, false if the id didn't exist.
+export function remove(id) {
+  const index = books.findIndex((b) => b.id === id);
+  if (index === -1) return false;
+  books.splice(index, 1);
+  return true;
+}
+</script>
+
+<h2 data-short="Controller">The controller: HTTP in, HTTP out</h2>
+<script type="text/plain" class="code" data-file="src/controllers/books.controller.js">
+// ------------------------------------------------------------
+// src/controllers/books.controller.js
+// Each function: read the request -> call the service -> send a response.
+// ------------------------------------------------------------
+
+// `import * as booksService` gathers every export of that file into one
+// object, so calls read clearly: booksService.getById(7).
+import * as booksService from '../services/books.service.js';
+
+// Small private helper (not exported): params arrive as strings.
+function parseId(value) {
+  const id = Number(value);
+  return Number.isInteger(id) && id > 0 ? id : null;
+}
+
+// Basic checks for now. Lesson 6 replaces this with proper schemas.
+function checkBook(body) {
+  const { title, author, year, genre } = body ?? {};
+  if (typeof title !== 'string' || !title.trim()) return { error: 'title is required' };
+  if (typeof author !== 'string' || !author.trim()) return { error: 'author is required' };
+  const book = { title: title.trim(), author: author.trim() };
+  if (Number.isInteger(year)) book.year = year;
+  if (typeof genre === 'string') book.genre = genre;
+  return { book };
+}
+
+// GET /api/books
+export function list(req, res) {
+  const { genre, author, minYear, q } = req.query;
+
+  // Convert HTTP strings into the plain values the service expects.
+  const filters = { genre, author, q };
+  if (minYear !== undefined) {
+    filters.minYear = Number(minYear);
+    if (!Number.isInteger(filters.minYear)) {
+      return res.status(400).json({ error: 'minYear must be a whole number' });
+    }
+  }
+
+  const books = booksService.list(filters);
+  res.json({ count: books.length, data: books });
+}
+
+// GET /api/books/:id
+export function getOne(req, res) {
+  const id = parseId(req.params.id);
+  if (id === null) return res.status(400).json({ error: 'Book id must be a positive whole number' });
+
+  const book = booksService.getById(id);
+  if (!book) return res.status(404).json({ error: `No book with id ${id}` });
+
+  res.json(book);
+}
+
+// POST /api/books
+export function create(req, res) {
+  const { error, book } = checkBook(req.body);
+  if (error) return res.status(400).json({ error });
+
+  const created = booksService.create(book);
+  res.status(201).location(`/api/books/${created.id}`).json(created);
+}
+
+// PATCH /api/books/:id
+export function update(req, res) {
+  const id = parseId(req.params.id);
+  if (id === null) return res.status(400).json({ error: 'Book id must be a positive whole number' });
+
+  // Allow-list the fields that may change.
+  const { title, author, year, genre } = req.body ?? {};
+  const changes = {};
+  if (typeof title === 'string' && title.trim()) changes.title = title.trim();
+  if (typeof author === 'string' && author.trim()) changes.author = author.trim();
+  if (Number.isInteger(year)) changes.year = year;
+  if (typeof genre === 'string') changes.genre = genre;
+
+  const book = booksService.update(id, changes);
+  if (!book) return res.status(404).json({ error: `No book with id ${id}` });
+  res.json(book);
+}
+
+// DELETE /api/books/:id
+// Named `remove` because `delete` is a reserved word in JavaScript.
+export function remove(req, res) {
+  const id = parseId(req.params.id);
+  if (id === null) return res.status(400).json({ error: 'Book id must be a positive whole number' });
+
+  const deleted = booksService.remove(id);
+  if (!deleted) return res.status(404).json({ error: `No book with id ${id}` });
+  res.status(204).end();
+}
+</script>
+
+<h2 data-short="Router">The router: a mini app for one resource</h2>
+<p><code>express.Router()</code> creates a small, self-contained set of routes and middleware. You build it in its own file, then <em>mount</em> it on a path in <code>app.js</code>. Inside the router, paths are written <strong>relative to the mount point</strong>.</p>
+<script type="text/plain" class="code" data-file="src/routes/books.routes.js">
+import { Router } from 'express';
+import * as books from '../controllers/books.controller.js';
+import { requireApiKey } from '../middleware/requireApiKey.js';
+
+// A Router has the same .get/.post/.use methods as `app`.
+export const booksRouter = Router();
+
+// This router will be mounted at /api/books (see app.js), so:
+//   '/'    here means /api/books
+//   '/:id' here means /api/books/:id
+// The file reads like a table of contents for the books resource.
+booksRouter.get('/', books.list);
+booksRouter.get('/:id', books.getOne);
+booksRouter.post('/', requireApiKey, books.create);
+booksRouter.patch('/:id', requireApiKey, books.update);
+booksRouter.delete('/:id', requireApiKey, books.remove);
+</script>
+
+<h2 data-short="app & server">app.js and server.js</h2>
+<script type="text/plain" class="code" data-file="src/app.js">
+// ------------------------------------------------------------
+// src/app.js — BUILD the app: global middleware, routers, fallbacks.
+// It does NOT call listen(). Read on for why.
+// ------------------------------------------------------------
+import express from 'express';
+import { requestId } from './middleware/requestId.js';
+import { logger } from './middleware/logger.js';
+import { notFound } from './middleware/notFound.js';
+import { booksRouter } from './routes/books.routes.js';
+
+export const app = express();
+
+// 1. Global middleware, in pipeline order (lesson 4)
+app.use(requestId);
+app.use(logger);
+app.use(express.json());
+
+// 2. A health check: load balancers and uptime monitors call this
+//    to ask "are you alive?". Lesson 9 makes it check the database too.
+app.get('/health', (req, res) => res.json({ status: 'ok' }));
+
+// 3. Mount routers. Every route in booksRouter now lives under /api/books.
+//    Adding authors later is one more line: app.use('/api/authors', authorsRouter)
+app.use('/api/books', booksRouter);
+
+// 4. Fallback for everything that matched nothing above. Always last.
+app.use(notFound);
+</script>
+<script type="text/plain" class="code" data-file="src/server.js">
+// ------------------------------------------------------------
+// src/server.js — START the app. The only file that opens a port.
+// ------------------------------------------------------------
+import { app } from './app.js';
+import { config } from './config.js';
+
+app.listen(config.port, (error) => {
+  if (error) throw error;
+  console.log(`Bookshelf API (${config.env}) on http://localhost:${config.port}`);
+});
+</script>
+
+<div class="why"><b>Why split app.js from server.js?</b><p>In lesson 10 your tests will <code>import { app }</code> and send requests to it directly, with no port, no clashing with a running dev server, and no cleanup. If <code>app.js</code> called <code>listen()</code> itself, merely importing it would start a server. Separating "build" from "start" keeps both possible.</p></div>
+
+<div class="note"><b>Imports between your own files</b><p>In ES modules, relative imports <strong>must</strong> include the <code>.js</code> extension: <code>'./app.js'</code>, not <code>'./app'</code>. Packages from npm (<code>'express'</code>) and Node built-ins (<code>'node:crypto'</code>) are imported by name. <code>../</code> means "go up one folder", so from <code>src/routes/</code>, <code>'../controllers/books.controller.js'</code> points to <code>src/controllers/</code>.</p></div>
+
+<h2 data-short="Run it">Run it</h2>
+<p>Start it with <code>npm run dev</code>. The API behaves exactly like lesson 4's. That's the point of a refactor: the structure changes and the behaviour doesn't. Check a few requests:</p>
+<div class="tabs">
+<script type="text/plain" class="code" data-lang="ps" data-tab="PowerShell">
+Invoke-RestMethod http://localhost:3000/health
+Invoke-RestMethod "http://localhost:3000/api/books?minYear=1900" | ConvertTo-Json -Depth 5
+
+$body = @{ title = 'Beloved'; author = 'Toni Morrison'; year = 1987; genre = 'classic' } | ConvertTo-Json
+Invoke-RestMethod http://localhost:3000/api/books -Method Post -ContentType 'application/json' -Body $body -Headers @{ 'X-API-Key' = 'dev-secret-key' }
+</script>
+<script type="text/plain" class="code" data-lang="sh" data-tab="curl">
+curl http://localhost:3000/health
+curl "http://localhost:3000/api/books?minYear=1900"
+
+curl -X POST http://localhost:3000/api/books \
+  -H "X-API-Key: dev-secret-key" -H "Content-Type: application/json" \
+  -d '{"title":"Beloved","author":"Toni Morrison","year":1987,"genre":"classic"}'
+</script>
+</div>
+<p>Now prove the config check works: rename <code>.env</code> to <code>.env.off</code> and restart. The server refuses to start and prints <code>Missing environment variable API_KEY</code>. Rename it back.</p>
+
+<h2 data-short="Follow a request">Follow one request through the files</h2>
+<p>Here's the path of <code>PATCH /api/books/2</code>, file by file. Being able to trace this in your head is the main skill this lesson teaches.</p>
+<ul class="lines">
+  <li><code>src/server.js</code><span>The port receives the request and passes it to <code>app</code>.</span></li>
+  <li><code>src/app.js</code><span>Global middleware runs: <code>requestId</code>, <code>logger</code>, <code>express.json()</code>. The path starts with <code>/api/books</code>, so the request enters <code>booksRouter</code> with the remaining path <code>/2</code>.</span></li>
+  <li><code>src/routes/books.routes.js</code><span><code>PATCH /:id</code> matches with <code>id = "2"</code>. Its middleware list runs: <code>requireApiKey</code>, then <code>books.update</code>.</span></li>
+  <li><code>src/controllers/books.controller.js</code><span><code>update</code> parses the id, builds <code>changes</code> from the body, and calls <code>booksService.update(2, changes)</code>.</span></li>
+  <li><code>src/services/books.service.js</code><span>Finds the book, applies the changes, returns it. No HTTP knowledge involved.</span></li>
+  <li>back in the controller<span>Got a book back, so it sends <code>res.json(book)</code> with status 200. Had it got <code>null</code>, it would have sent a 404.</span></li>
+</ul>
+
+<h2 data-short="Nested routers">Nested routers and mergeParams</h2>
+<p>Resources often belong to other resources: the ingredients of a recipe, the comments on a post. You give the child its own router and mount it <em>inside</em> the parent's path. There's one catch, shown here:</p>
+<script type="text/plain" class="code" data-title="Mounting a child router under a parameter">
+import { Router } from 'express';
+
+// By default a router can't see params from the path it was mounted on.
+// { mergeParams: true } makes the parent's :recipeId visible in req.params.
+const ingredientsRouter = Router({ mergeParams: true });
+
+ingredientsRouter.get('/', (req, res) => {
+  // Without mergeParams, req.params.recipeId would be undefined here.
+  res.json({ recipeId: req.params.recipeId, ingredients: [] });
+});
+
+const recipesRouter = Router();
+recipesRouter.use('/:recipeId/ingredients', ingredientsRouter);
+
+app.use('/api/recipes', recipesRouter);
+// GET /api/recipes/4/ingredients -> { "recipeId": "4", "ingredients": [] }
+</script>
+
+<section class="scenario" id="scenario">
+  <span class="badge">Scenario</span>
+  <h2 data-short="Scenario">Refactor the recipe app</h2>
+  <p class="story">A friend's recipe app started as a weekend project. Its <code>server.js</code> now holds everything, and every change breaks something. They've asked you to restructure it, and to add ingredients as a nested resource while you're there. Here's the part that matters:</p>
+<script type="text/plain" class="code" data-file="server.js (the messy original)">
+import express from 'express';
+const app = express();
+app.use(express.json());
+
+let recipes = [
+  { id: 1, name: 'Pancakes', minutes: 20, ingredients: [{ id: 1, name: 'flour', amount: '200 g' }, { id: 2, name: 'milk', amount: '300 ml' }] },
+  { id: 2, name: 'Tomato soup', minutes: 35, ingredients: [{ id: 1, name: 'tomatoes', amount: '800 g' }] },
+];
+let nextRecipeId = 3;
+
+app.get('/api/recipes', (req, res) => {
+  const max = req.query.maxMinutes ? Number(req.query.maxMinutes) : Infinity;
+  res.json(recipes.filter((r) => r.minutes <= max).map(({ ingredients, ...r }) => r));
+});
+app.get('/api/recipes/:id', (req, res) => {
+  const r = recipes.find((x) => x.id === Number(req.params.id));
+  if (!r) return res.status(404).json({ error: 'not found' });
+  res.json(r);
+});
+app.post('/api/recipes', (req, res) => {
+  if (!req.body?.name) return res.status(400).json({ error: 'name required' });
+  const r = { id: nextRecipeId++, name: req.body.name, minutes: req.body.minutes ?? 0, ingredients: [] };
+  recipes.push(r);
+  res.status(201).json(r);
+});
+
+app.listen(3000);
+</script>
+  <h3>Requirements</h3>
+  <ul class="reqs">
+    <li>Use the same layout as <code>bookshelf-api</code>: <code>config.js</code>, <code>app.js</code>, <code>server.js</code>, and routes, controllers and services folders. The port comes from <code>.env</code>.</li>
+    <li>The three existing endpoints keep behaving the same, but lists use the <code>{ count, data }</code> envelope and ids are checked (<code>400</code> for invalid ones).</li>
+    <li>Add an ingredients sub-resource with its own router using <code>mergeParams</code>: <code>GET /api/recipes/:recipeId/ingredients</code>, <code>POST</code> to the same path (body <code>{ name, amount }</code>, both required strings) and <code>DELETE /api/recipes/:recipeId/ingredients/:ingredientId</code>.</li>
+    <li>All recipe and ingredient data lives in <code>recipes.service.js</code>. No other file touches the array.</li>
+    <li>A missing recipe in any ingredient route returns <code>404 "No recipe with id N"</code>.</li>
+  </ul>
+  <details><summary>Hint 1: where does ingredient logic go?</summary><div class="body"><p>Both resources live in one array, so one service can own both: <code>listIngredients(recipeId)</code>, <code>addIngredient(recipeId, data)</code> and <code>removeIngredient(recipeId, ingredientId)</code>. Return <code>null</code> when the recipe is missing, so the controller can tell "no recipe" apart from "no ingredient".</p></div></details>
+  <details><summary>Hint 2: ingredient ids</summary><div class="body"><p>Ingredient ids only need to be unique within their recipe. Use <code>Math.max(0, ...recipe.ingredients.map(i =&gt; i.id)) + 1</code>.</p></div></details>
+  <details class="solution"><summary>Show a reference solution</summary><div class="body">
+  <p><code>config.js</code>, <code>server.js</code>, <code>.env</code> and the <code>notFound</code> middleware follow the bookshelf pattern (the recipe app only needs <code>PORT</code>, so leave out <code>API_KEY</code>). Here are the files that differ.</p>
+<script type="text/plain" class="code" data-file="src/services/recipes.service.js">
+const recipes = [
+  { id: 1, name: 'Pancakes', minutes: 20, ingredients: [{ id: 1, name: 'flour', amount: '200 g' }, { id: 2, name: 'milk', amount: '300 ml' }] },
+  { id: 2, name: 'Tomato soup', minutes: 35, ingredients: [{ id: 1, name: 'tomatoes', amount: '800 g' }] },
+];
+let nextRecipeId = 3;
+
+const summary = ({ ingredients, ...rest }) => rest;
+
+export function list({ maxMinutes = Infinity } = {}) {
+  return recipes.filter((r) => r.minutes <= maxMinutes).map(summary);
+}
+
+export function getById(id) {
+  return recipes.find((r) => r.id === id) ?? null;
+}
+
+export function create({ name, minutes = 0 }) {
+  const recipe = { id: nextRecipeId++, name, minutes, ingredients: [] };
+  recipes.push(recipe);
+  return recipe;
+}
+
+// --- ingredients: null means "recipe not found" ---
+export function listIngredients(recipeId) {
+  return getById(recipeId)?.ingredients ?? null;
+}
+
+export function addIngredient(recipeId, { name, amount }) {
+  const recipe = getById(recipeId);
+  if (!recipe) return null;
+  const id = Math.max(0, ...recipe.ingredients.map((i) => i.id)) + 1;
+  const ingredient = { id, name, amount };
+  recipe.ingredients.push(ingredient);
+  return ingredient;
+}
+
+// Returns null (no recipe), false (no ingredient) or true (deleted).
+export function removeIngredient(recipeId, ingredientId) {
+  const recipe = getById(recipeId);
+  if (!recipe) return null;
+  const index = recipe.ingredients.findIndex((i) => i.id === ingredientId);
+  if (index === -1) return false;
+  recipe.ingredients.splice(index, 1);
+  return true;
+}
+</script>
+<script type="text/plain" class="code" data-file="src/controllers/recipes.controller.js">
+import * as recipesService from '../services/recipes.service.js';
+
+const parseId = (v) => { const id = Number(v); return Number.isInteger(id) && id > 0 ? id : null; };
+const isText = (v) => typeof v === 'string' && v.trim() !== '';
+
+export function list(req, res) {
+  const filters = {};
+  if (req.query.maxMinutes !== undefined) {
+    filters.maxMinutes = Number(req.query.maxMinutes);
+    if (!Number.isFinite(filters.maxMinutes)) return res.status(400).json({ error: 'maxMinutes must be a number' });
+  }
+  const data = recipesService.list(filters);
+  res.json({ count: data.length, data });
+}
+
+export function getOne(req, res) {
+  const id = parseId(req.params.recipeId);
+  if (id === null) return res.status(400).json({ error: 'Recipe id must be a positive whole number' });
+  const recipe = recipesService.getById(id);
+  if (!recipe) return res.status(404).json({ error: `No recipe with id ${id}` });
+  res.json(recipe);
+}
+
+export function create(req, res) {
+  const { name, minutes } = req.body ?? {};
+  if (!isText(name)) return res.status(400).json({ error: 'name is required' });
+  if (minutes !== undefined && (!Number.isInteger(minutes) || minutes < 0)) {
+    return res.status(400).json({ error: 'minutes must be a whole number, 0 or more' });
+  }
+  const recipe = recipesService.create({ name: name.trim(), minutes });
+  res.status(201).location(`/api/recipes/${recipe.id}`).json(recipe);
+}
+</script>
+<script type="text/plain" class="code" data-file="src/controllers/ingredients.controller.js">
+import * as recipesService from '../services/recipes.service.js';
+
+const parseId = (v) => { const id = Number(v); return Number.isInteger(id) && id > 0 ? id : null; };
+const isText = (v) => typeof v === 'string' && v.trim() !== '';
+
+export function list(req, res) {
+  const recipeId = parseId(req.params.recipeId);   // visible thanks to mergeParams
+  if (recipeId === null) return res.status(400).json({ error: 'Recipe id must be a positive whole number' });
+  const ingredients = recipesService.listIngredients(recipeId);
+  if (ingredients === null) return res.status(404).json({ error: `No recipe with id ${recipeId}` });
+  res.json({ count: ingredients.length, data: ingredients });
+}
+
+export function create(req, res) {
+  const recipeId = parseId(req.params.recipeId);
+  if (recipeId === null) return res.status(400).json({ error: 'Recipe id must be a positive whole number' });
+  const { name, amount } = req.body ?? {};
+  if (!isText(name) || !isText(amount)) return res.status(400).json({ error: 'name and amount are required strings' });
+  const ingredient = recipesService.addIngredient(recipeId, { name: name.trim(), amount: amount.trim() });
+  if (ingredient === null) return res.status(404).json({ error: `No recipe with id ${recipeId}` });
+  res.status(201).json(ingredient);
+}
+
+export function remove(req, res) {
+  const recipeId = parseId(req.params.recipeId);
+  const ingredientId = parseId(req.params.ingredientId);
+  if (recipeId === null || ingredientId === null) return res.status(400).json({ error: 'Ids must be positive whole numbers' });
+  const result = recipesService.removeIngredient(recipeId, ingredientId);
+  if (result === null) return res.status(404).json({ error: `No recipe with id ${recipeId}` });
+  if (result === false) return res.status(404).json({ error: `Recipe ${recipeId} has no ingredient ${ingredientId}` });
+  res.status(204).end();
+}
+</script>
+<script type="text/plain" class="code" data-file="src/routes/recipes.routes.js">
+import { Router } from 'express';
+import * as recipes from '../controllers/recipes.controller.js';
+import * as ingredients from '../controllers/ingredients.controller.js';
+
+// Child router first. mergeParams lets it read :recipeId from the parent path.
+const ingredientsRouter = Router({ mergeParams: true });
+ingredientsRouter.get('/', ingredients.list);
+ingredientsRouter.post('/', ingredients.create);
+ingredientsRouter.delete('/:ingredientId', ingredients.remove);
+
+export const recipesRouter = Router();
+recipesRouter.get('/', recipes.list);
+recipesRouter.post('/', recipes.create);
+recipesRouter.get('/:recipeId', recipes.getOne);
+recipesRouter.use('/:recipeId/ingredients', ingredientsRouter);
+</script>
+<script type="text/plain" class="code" data-file="src/app.js">
+import express from 'express';
+import { recipesRouter } from './routes/recipes.routes.js';
+import { notFound } from './middleware/notFound.js';
+
+export const app = express();
+app.use(express.json());
+app.use('/api/recipes', recipesRouter);
+app.use(notFound);
+</script>
+  </div></details>
+</section>
+
+<h2 data-short="Check yourself">Check yourself</h2>
+<details><summary>A teammate puts res.status(404) inside books.service.js. Why is that a problem?</summary><div class="body"><p>The service would need <code>res</code>, tying it to HTTP. It could no longer be reused from a script, a scheduled job or a test without faking a response object. Services return values (like <code>null</code>); controllers decide on status codes.</p></div></details>
+<details><summary>A router is mounted with app.use('/api/books', booksRouter). Which full URL does booksRouter.get('/:id/reviews') handle?</summary><div class="body"><p><code>GET /api/books/:id/reviews</code>. Router paths are relative to the mount path.</p></div></details>
+<details><summary>Why does the server crash on startup when API_KEY is missing, instead of starting anyway?</summary><div class="body"><p>Failing fast. A crash at startup with a clear message is found in seconds. A server that starts and fails on the first write request might go unnoticed until a user hits it.</p></div></details>
+<details><summary>Why is .env in .gitignore while .env.example is committed?</summary><div class="body"><p><code>.env</code> holds real secrets and machine-specific values that must never reach a repository. <code>.env.example</code> holds no secrets, and it documents which settings the app needs.</p></div></details>
+
+<nav id="lesson-foot" aria-label="Lesson navigation"></nav>
+</article>
+</main>
+</div>
+<script src="assets/app.js"></script>
+</body>
+</html>

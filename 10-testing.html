@@ -1,0 +1,642 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>10 · Testing your API</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=JetBrains+Mono:wght@400;600&family=Outfit:wght@600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<header id="topbar"></header>
+<div class="shell">
+<nav class="sidebar" id="sidebar" aria-label="Lessons"></nav>
+<main>
+<article class="content">
+
+<header class="lesson-head">
+  <div class="kicker">Lesson 10 · about 55 minutes</div>
+  <h1>Testing your API</h1>
+  <p class="lede">So far you've checked everything by hand with curl. That doesn't scale: every change could break something you tested last week. Automated tests send the same requests in a second, every time you run them. This lesson adds a test suite to the bookshelf using only Node's built-in test runner and one small library.</p>
+  <div class="learn">
+    <h4>You will learn</h4>
+    <ul><li>Node's built-in test runner: <code>describe</code>, <code>it</code>, <code>assert</code></li><li>supertest: sending requests to <code>app</code> without a port</li><li>A separate test configuration with an in-memory database</li></ul>
+    <ul><li>Helpers that create users and tokens for tests</li><li>What to test: the happy path, the errors and the rules</li><li>Test-driven development: test first, then code</li></ul>
+  </div>
+</header>
+<ul class="toc" id="toc"></ul>
+
+<h2 data-short="What & why">What an API test looks like</h2>
+<p>An API test is a script that sends a request and checks the response, the same thing you did with curl but written down so a computer can repeat it. Every test follows the same three steps, often called <em>arrange, act, assert</em>:</p>
+<script type="text/plain" class="code" data-title="The shape of every test">
+it('creates a book and returns 201', async () => {
+  // ARRANGE: set up what the test needs (a logged-in user)
+  const user = await createUser();
+
+  // ACT: do the one thing being tested
+  const res = await request(app).post('/api/books').set(user.auth).send({ title: 'Dune', author: 'Frank Herbert' });
+
+  // ASSERT: check the result is what it should be
+  assert.equal(res.status, 201);
+  assert.equal(res.body.title, 'Dune');
+});
+</script>
+<p>Remember why lesson 5 split <code>app.js</code> from <code>server.js</code>? This is the payoff. Tests import <code>app</code> directly, and <strong>supertest</strong> sends requests to it in memory: no port, no running server, no clash with <code>npm run dev</code>.</p>
+
+<h2 data-short="Setup">Set up the test environment</h2>
+<p>Continue in <code>bookshelf-api</code>. Node has a test runner built in since version 18, so you only need supertest:</p>
+<div class="tabs">
+<script type="text/plain" class="code" data-lang="ps" data-tab="PowerShell">
+# --save-dev: needed for development only, not for running the app in production
+npm install --save-dev supertest
+New-Item -ItemType Directory -Force tests
+</script>
+<script type="text/plain" class="code" data-lang="sh" data-tab="curl">
+# --save-dev: needed for development only, not for running the app in production
+npm install --save-dev supertest
+mkdir -p tests
+</script>
+</div>
+
+<p>Tests get their own settings file. The important line is <code>DB_FILE=:memory:</code>: every test file gets a brand-new, empty database in RAM. It's fast, it's isolated, and it never touches your real data.</p>
+<script type="text/plain" class="code" data-lang="env" data-file=".env.test">
+# Settings used ONLY by `npm test`. Safe to commit: no real secrets here.
+NODE_ENV=test
+# A fresh database in memory for each test file: fast, and gone afterwards.
+DB_FILE=:memory:
+JWT_SECRET=test-only-secret-that-is-long-enough-to-pass-the-check
+JWT_EXPIRES_IN=5m
+</script>
+<p>Recall what <code>NODE_ENV=test</code> already switches off: the request logger (lesson 5), the sample data (lesson 7) and the rate limits (lesson 9). Now add the <code>test</code> script:</p>
+<script type="text/plain" class="code" data-lang="json" data-file="package.json">
+{
+  "name": "bookshelf-api",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "node --watch --env-file-if-exists=.env src/server.js",
+    "start": "node --env-file-if-exists=.env src/server.js",
+    "make-admin": "node --env-file-if-exists=.env scripts/make-admin.js",
+    "test": "node --env-file=.env.test --test",
+    "test:watch": "node --env-file=.env.test --test --watch"
+  },
+  "dependencies": {
+    "cors": "^2.8.6",
+    "express": "^5.3.0",
+    "express-rate-limit": "^8.7.5",
+    "helmet": "^8.3.0",
+    "jsonwebtoken": "^9.0.3",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "supertest": "^7.3.2"
+  }
+}
+</script>
+<ul class="lines">
+  <li><code>--env-file=.env.test</code><span>Loads the test settings instead of <code>.env</code>, before any of your code runs.</span></li>
+  <li><code>--test</code><span>Finds and runs every file named <code>*.test.js</code> (outside <code>node_modules</code>), each in its own process, so each gets its own in-memory database.</span></li>
+  <li><code>--watch</code><span>Reruns the tests whenever you save a file. Great while you're working.</span></li>
+</ul>
+
+<h2 data-short="First test">Your first test</h2>
+<script type="text/plain" class="code" data-file="tests/health.test.js">
+// ------------------------------------------------------------
+// tests/health.test.js — the smallest useful test file.
+// ------------------------------------------------------------
+
+// Node's built-in test functions. No install needed.
+import { describe, it } from 'node:test';
+// assert/strict: equal() uses ===, so 200 and "200" are NOT equal.
+import assert from 'node:assert/strict';
+// supertest wraps your app so you can send it requests.
+import request from 'supertest';
+import { app } from '../src/app.js';
+
+// describe() groups related tests under a name; it() is one test case.
+// The names read as sentences in the output: "GET /health › reports ok".
+describe('GET /health', () => {
+  it('reports ok when the database answers', async () => {
+    // request(app) starts the app on a temporary internal port, sends the
+    // request, collects the response, and shuts it down again.
+    const res = await request(app).get('/health');
+
+    assert.equal(res.status, 200);
+    assert.equal(res.body.status, 'ok');   // res.body is the parsed JSON
+  });
+
+  it('answers unknown routes with a JSON 404', async () => {
+    const res = await request(app).get('/no/such/route');
+
+    assert.equal(res.status, 404);
+    // deepEqual compares objects and arrays by content, not by identity.
+    assert.deepEqual(Object.keys(res.body.error).sort(), ['message', 'requestId', 'status']);
+  });
+});
+</script>
+<p>Run it:</p>
+<script type="text/plain" class="code" data-lang="sh" data-title="Terminal">
+npm test
+</script>
+<script type="text/plain" class="code" data-lang="out" data-title="Output">
+▶ GET /health
+  ✔ reports ok when the database answers (14.2ms)
+  ✔ answers unknown routes with a JSON 404 (2.9ms)
+✔ GET /health (18.4ms)
+ℹ tests 2
+ℹ suites 1
+ℹ pass 2
+ℹ fail 0
+</script>
+<p>Now break it on purpose: change <code>'ok'</code> to <code>'okay'</code> in the test and run it again. The runner shows the expected and actual values side by side, and the command exits with an error code, which is how automated pipelines know to stop a bad deploy. Change it back.</p>
+
+<h2 data-short="Helpers">Helpers: users and tokens on demand</h2>
+<p>Many tests need a logged-in user. Rather than repeating the register call everywhere, put it in a helper. Note the filename: no <code>.test</code>, so the runner doesn't treat it as a test file.</p>
+<script type="text/plain" class="code" data-file="tests/helpers.js">
+// ------------------------------------------------------------
+// tests/helpers.js — shared setup for tests. Not a test file itself.
+// ------------------------------------------------------------
+import request from 'supertest';
+import { app } from '../src/app.js';
+import { db } from '../src/db/database.js';
+
+let counter = 0;
+
+// Register a brand-new user through the real API and return everything a
+// test needs: the user, its token, and a ready-made Authorization header.
+// Each call makes a unique email, so tests never collide.
+export async function createUser({ admin = false } = {}) {
+  counter += 1;
+  const res = await request(app)
+    .post('/api/auth/register')
+    .send({ email: `user${counter}@test.dev`, name: `User ${counter}`, password: 'password123' });
+
+  if (res.status !== 201) {
+    throw new Error(`createUser failed: ${res.status} ${JSON.stringify(res.body)}`);
+  }
+
+  const user = res.body.user;
+  if (admin) {
+    // There's no API to become admin (on purpose), so tests go to the database,
+    // just like scripts/make-admin.js does.
+    db.prepare("UPDATE users SET role = 'admin' WHERE id = ?").run(user.id);
+    user.role = 'admin';
+  }
+
+  return { ...user, token: res.body.token, auth: { Authorization: `Bearer ${res.body.token}` } };
+}
+
+// Create a book owned by `user`. Fields can be overridden per test.
+export async function createBook(user, fields = {}) {
+  counter += 1;
+  const res = await request(app)
+    .post('/api/books')
+    .set(user.auth)                                   // .set() adds headers
+    .send({ title: `Test book ${counter}`, author: 'Test Author', ...fields });
+
+  if (res.status !== 201) {
+    throw new Error(`createBook failed: ${res.status} ${JSON.stringify(res.body)}`);
+  }
+  return res.body;
+}
+</script>
+
+<h2 data-short="Auth tests">Testing authentication</h2>
+<script type="text/plain" class="code" data-file="tests/auth.test.js">
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import request from 'supertest';
+import { app } from '../src/app.js';
+import { createUser } from './helpers.js';
+
+describe('POST /api/auth/register', () => {
+  it('creates an account, returns a token, and never exposes the password', async () => {
+    const res = await request(app)
+      .post('/api/auth/register')
+      .send({ email: '  Mixed.Case@Test.dev ', name: 'Mia', password: 'a long passphrase' });
+
+    assert.equal(res.status, 201);
+    assert.equal(res.body.user.email, 'mixed.case@test.dev'); // trimmed + lowercased by the schema
+    assert.equal(res.body.user.role, 'member');               // never admin by default
+    assert.ok(res.body.token);                                 // ok() = "is truthy"
+    // The whole response, as text, must not contain any password or hash.
+    assert.doesNotMatch(JSON.stringify(res.body), /password|hash/i);
+  });
+
+  it('rejects a duplicate email with 409, whatever its letter case', async () => {
+    const body = { email: 'dup@test.dev', name: 'A', password: 'password123' };
+    await request(app).post('/api/auth/register').send(body).expect(201); // .expect() asserts the status inline
+
+    const res = await request(app).post('/api/auth/register').send({ ...body, email: 'DUP@test.dev' });
+    assert.equal(res.status, 409);
+  });
+
+  it('reports every validation problem at once', async () => {
+    const res = await request(app).post('/api/auth/register').send({ email: 'nope', password: 'short' });
+
+    assert.equal(res.status, 400);
+    const paths = res.body.error.details.map((d) => d.path).sort();
+    assert.deepEqual(paths, ['email', 'name', 'password']);
+  });
+});
+
+describe('POST /api/auth/login', () => {
+  it('returns a token for the right password', async () => {
+    const user = await createUser();
+    const res = await request(app).post('/api/auth/login').send({ email: user.email, password: 'password123' });
+
+    assert.equal(res.status, 200);
+    assert.ok(res.body.token);
+  });
+
+  it('gives the same answer for a wrong password and an unknown email', async () => {
+    const user = await createUser();
+    const wrongPassword = await request(app).post('/api/auth/login').send({ email: user.email, password: 'nope-nope' });
+    const unknownEmail = await request(app).post('/api/auth/login').send({ email: 'ghost@test.dev', password: 'nope-nope' });
+
+    assert.equal(wrongPassword.status, 401);
+    assert.equal(unknownEmail.status, 401);
+    // Same message, so attackers can't use login to discover registered emails.
+    assert.equal(wrongPassword.body.error.message, unknownEmail.body.error.message);
+  });
+});
+
+describe('GET /api/auth/me', () => {
+  it('returns the current user for a valid token', async () => {
+    const user = await createUser();
+    const res = await request(app).get('/api/auth/me').set(user.auth);
+
+    assert.equal(res.status, 200);
+    assert.equal(res.body.user.id, user.id);
+  });
+
+  it('rejects a missing token, a garbage token, and a tampered token', async () => {
+    const user = await createUser();
+
+    // Tamper: swap the payload for one claiming to be user 999, keep the old signature.
+    const [header, , signature] = user.token.split('.');
+    const fakePayload = Buffer.from(JSON.stringify({ sub: '999' })).toString('base64url');
+    const tampered = `${header}.${fakePayload}.${signature}`;
+
+    for (const headers of [{}, { Authorization: 'Bearer garbage' }, { Authorization: `Bearer ${tampered}` }]) {
+      const res = await request(app).get('/api/auth/me').set(headers);
+      assert.equal(res.status, 401, `expected 401 for headers ${JSON.stringify(headers)}`);
+    }
+  });
+});
+</script>
+
+<h2 data-short="Book tests">Testing the books resource</h2>
+<script type="text/plain" class="code" data-file="tests/books.test.js">
+import { describe, it, before } from 'node:test';
+import assert from 'node:assert/strict';
+import request from 'supertest';
+import { app } from '../src/app.js';
+import { createUser, createBook } from './helpers.js';
+
+describe('books: reading and listing', () => {
+  let owner;
+
+  // before() runs ONCE before the tests in this describe block.
+  // Five books with known years, so we can check sorting and paging precisely.
+  before(async () => {
+    owner = await createUser();
+    for (const [title, year] of [['Alpha', 1990], ['Bravo', 1970], ['Charlie', 2010], ['Delta', 1950], ['Echo', 2000]]) {
+      await createBook(owner, { title, year, genre: 'mystery' });
+    }
+  });
+
+  it('pages through results with meta and links', async () => {
+    const res = await request(app).get('/api/books?genre=mystery&pageSize=2&page=2');
+
+    assert.equal(res.status, 200);
+    assert.equal(res.body.count, 2);
+    assert.deepEqual(res.body.meta, { page: 2, pageSize: 2, total: 5, totalPages: 3 });
+    assert.match(res.body.links.next, /page=3/);   // match() tests against a regular expression
+    assert.match(res.body.links.prev, /page=1/);
+  });
+
+  it('sorts by year, newest first', async () => {
+    const res = await request(app).get('/api/books?genre=mystery&sort=-year');
+    const years = res.body.data.map((b) => b.year);
+    assert.deepEqual(years, [2010, 2000, 1990, 1970, 1950]);
+  });
+
+  it('rejects sorting by a field that is not allowed', async () => {
+    const res = await request(app).get('/api/books?sort=password_hash');
+    assert.equal(res.status, 400);
+  });
+
+  it('returns 404 for a missing book and 400 for a malformed id', async () => {
+    await request(app).get('/api/books/999999').expect(404);
+    await request(app).get('/api/books/not-a-number').expect(400);
+  });
+});
+
+describe('books: creating', () => {
+  it('requires a logged-in user', async () => {
+    const res = await request(app).post('/api/books').send({ title: 'X', author: 'Y' });
+    assert.equal(res.status, 401);
+  });
+
+  it('creates a book owned by the caller, ignoring fields it should not accept', async () => {
+    const user = await createUser();
+    const res = await request(app)
+      .post('/api/books')
+      .set(user.auth)
+      .send({ title: '  Kindred ', author: 'Octavia E. Butler', year: 1979, createdBy: 12345, id: 1 });
+
+    assert.equal(res.status, 201);
+    assert.equal(res.headers.location, `/api/books/${res.body.id}`);
+    assert.equal(res.body.title, 'Kindred');          // trimmed
+    assert.equal(res.body.createdBy, user.id);        // from the token, not from the body
+    assert.notEqual(res.body.id, 1);                  // the server picks ids
+  });
+
+  it('returns 409 for a duplicate title and author', async () => {
+    const user = await createUser();
+    await createBook(user, { title: 'Only Once', author: 'Same Author' });
+    const res = await request(app).post('/api/books').set(user.auth).send({ title: 'Only Once', author: 'Same Author' });
+    assert.equal(res.status, 409);
+  });
+
+  it('reports invalid fields', async () => {
+    const user = await createUser();
+    const res = await request(app).post('/api/books').set(user.auth).send({ title: '', author: 'A', year: 3000, genre: 'poetry' });
+
+    assert.equal(res.status, 400);
+    assert.deepEqual(res.body.error.details.map((d) => d.path).sort(), ['genre', 'title', 'year']);
+  });
+});
+</script>
+
+<h2 data-short="Permission tests">Testing the permission rules</h2>
+<p>Authorization rules are where bugs hurt most: one missing check and anyone can delete anything. Test each rule from every side: the owner, another member, an admin and an anonymous caller.</p>
+<script type="text/plain" class="code" data-file="tests/permissions.test.js">
+import { describe, it, before } from 'node:test';
+import assert from 'node:assert/strict';
+import request from 'supertest';
+import { app } from '../src/app.js';
+import { createUser, createBook } from './helpers.js';
+
+describe('who may change a book', () => {
+  let owner, stranger, admin;
+
+  before(async () => {
+    owner = await createUser();
+    stranger = await createUser();
+    admin = await createUser({ admin: true });
+  });
+
+  it('lets the owner update their book', async () => {
+    const book = await createBook(owner);
+    const res = await request(app).patch(`/api/books/${book.id}`).set(owner.auth).send({ year: 2001 });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.year, 2001);
+  });
+
+  it('stops another member from updating or deleting it, and leaves the book unchanged', async () => {
+    const book = await createBook(owner, { year: 1999 });
+
+    await request(app).patch(`/api/books/${book.id}`).set(stranger.auth).send({ year: 1 }).expect(403);
+    await request(app).delete(`/api/books/${book.id}`).set(stranger.auth).expect(403);
+
+    // A 403 is not enough on its own: also prove nothing changed.
+    const after = await request(app).get(`/api/books/${book.id}`);
+    assert.equal(after.status, 200);
+    assert.equal(after.body.year, 1999);
+  });
+
+  it('lets an admin delete anyone\'s book', async () => {
+    const book = await createBook(owner);
+    await request(app).delete(`/api/books/${book.id}`).set(admin.auth).expect(204);
+    await request(app).get(`/api/books/${book.id}`).expect(404);
+  });
+
+  it('refuses anonymous changes with 401', async () => {
+    const book = await createBook(owner);
+    await request(app).delete(`/api/books/${book.id}`).expect(401);
+  });
+});
+
+describe('GET /api/users', () => {
+  it('is for admins only', async () => {
+    const member = await createUser();
+    const admin = await createUser({ admin: true });
+
+    await request(app).get('/api/users').expect(401);
+    await request(app).get('/api/users').set(member.auth).expect(403);
+
+    const res = await request(app).get('/api/users').set(admin.auth).expect(200);
+    assert.ok(res.body.count >= 2);
+  });
+});
+</script>
+
+<h2 data-short="Run it">Run the suite</h2>
+<script type="text/plain" class="code" data-lang="sh" data-title="Terminal">
+npm test
+</script>
+<p>You should see all 22 tests in 8 groups pass in about a second. Now prove the tests protect you. Make each change below, run <code>npm test</code>, watch the right test fail, and undo it:</p>
+<ol class="steps">
+  <li><p>In <code>books.controller.js</code>, delete the <code>assertCanModify(req.user, book)</code> line in <code>remove</code>. The "stops another member" test fails: a security hole caught before it shipped.</p></li>
+  <li><p>In <code>users.service.js</code>, add <code>passwordHash: row.password_hash</code> to <code>toUser</code>. The register test catches the leak.</p></li>
+  <li><p>In <code>books.service.js</code>, remove <code>, id</code> from the end of the <code>ORDER BY</code>. The tests still pass. That shows the tie-breaker has no test yet, and tests only protect what they check. Can you write one? (Hint: create several books with the same year and page through them.)</p></li>
+</ol>
+
+<div class="tip"><b>Useful runner options</b><p><code>npm run test:watch</code> reruns on every save. <code>npm test -- --test-name-pattern="409"</code> runs only tests whose names match. Add <code>it.only(...)</code> together with <code>--test-only</code> to focus on one test while debugging. <code>npm test -- --experimental-test-coverage</code> prints which lines your tests exercised.</p></div>
+
+<h2 data-short="What to test">What's worth testing</h2>
+<div class="scroll"><table class="tbl">
+  <tr><th>Test this</th><th>Because</th></tr>
+  <tr><td>The main success path of each endpoint</td><td>The feature works at all, with the right status and shape</td></tr>
+  <tr><td>Every permission rule, from each side</td><td>Security bugs are the most expensive kind</td></tr>
+  <tr><td>Validation: one bad request per rule</td><td>Bad input must be a 400, never a 500 or bad data in the database</td></tr>
+  <tr><td>Business rules (duplicates, limits, states)</td><td>They're the reason the API exists</td></tr>
+  <tr><td>Bugs you fixed</td><td>A test per bug makes sure it never comes back</td></tr>
+  <tr><td><em>Not</em> Express or Zod themselves</td><td>They have their own tests. Test <em>your</em> use of them.</td></tr>
+</table></div>
+
+<section class="scenario" id="scenario">
+  <span class="badge">Scenario</span>
+  <h2 data-short="Scenario">Favourites, test-first</h2>
+  <p class="story">Readers want to mark books as favourites. This time you'll work the way many teams do, with <strong>test-driven development</strong>: write the tests first and watch them fail ("red"), write just enough code to make them pass ("green"), then tidy up. The tests become the specification.</p>
+  <h3>Requirements</h3>
+  <ul class="reqs">
+    <li><code>PUT /api/books/:id/favorite</code> marks a book as a favourite of the logged-in user: <code>204</code>. Doing it twice is fine and still creates only one favourite (PUT is idempotent).</li>
+    <li><code>DELETE /api/books/:id/favorite</code> removes it: <code>204</code>, also when it wasn't a favourite (DELETE is idempotent too).</li>
+    <li><code>GET /api/favorites</code> lists the logged-in user's favourite books, most recently favourited first, as <code>{ count, data }</code>.</li>
+    <li>All three require login (<code>401</code>). A missing book gives <code>404</code>.</li>
+    <li>Users only ever see their own favourites. Deleting a book removes it from everyone's favourites.</li>
+    <li><strong>First</strong> write <code>tests/favorites.test.js</code> covering each rule above and watch it fail. <strong>Then</strong> implement.</li>
+  </ul>
+  <details><summary>Hint 1: the table</summary><div class="body"><p>A "join table" with two foreign keys and a composite primary key: <code>PRIMARY KEY (user_id, book_id)</code>, both with <code>ON DELETE CASCADE</code>, plus <code>created_at</code> for the ordering. Add it as the next migration.</p></div></details>
+  <details><summary>Hint 2: idempotent insert in one statement</summary><div class="body"><p><code>INSERT OR IGNORE INTO favorites (user_id, book_id) VALUES (?, ?)</code> does nothing when the row already exists, so no try/catch is needed.</p></div></details>
+  <details><summary>Hint 3: listing favourite books</summary><div class="body"><p>Join the two tables: <code>SELECT b.* FROM favorites f JOIN books b ON b.id = f.book_id WHERE f.user_id = ? ORDER BY f.created_at DESC, f.rowid DESC</code>. The <code>rowid</code> tie-breaker matters, because two favourites added in the same millisecond have identical timestamps.</p></div></details>
+  <details class="solution"><summary>Show a reference solution</summary><div class="body">
+  <p><strong>Step 1, red:</strong> the tests, written before any implementation.</p>
+<script type="text/plain" class="code" data-file="tests/favorites.test.js">
+import { describe, it, before } from 'node:test';
+import assert from 'node:assert/strict';
+import request from 'supertest';
+import { app } from '../src/app.js';
+import { createUser, createBook } from './helpers.js';
+
+describe('favourites', () => {
+  let ana, ben, book1, book2;
+
+  before(async () => {
+    ana = await createUser();
+    ben = await createUser();
+    book1 = await createBook(ana);
+    book2 = await createBook(ben);
+  });
+
+  const favorites = (user) => request(app).get('/api/favorites').set(user.auth);
+
+  it('requires login for all three endpoints', async () => {
+    await request(app).put(`/api/books/${book1.id}/favorite`).expect(401);
+    await request(app).delete(`/api/books/${book1.id}/favorite`).expect(401);
+    await request(app).get('/api/favorites').expect(401);
+  });
+
+  it('returns 404 for a book that does not exist', async () => {
+    await request(app).put('/api/books/999999/favorite').set(ana.auth).expect(404);
+  });
+
+  it('adds a favourite idempotently', async () => {
+    await request(app).put(`/api/books/${book1.id}/favorite`).set(ana.auth).expect(204);
+    await request(app).put(`/api/books/${book1.id}/favorite`).set(ana.auth).expect(204);
+
+    const res = await favorites(ana).expect(200);
+    assert.equal(res.body.count, 1);
+    assert.equal(res.body.data[0].id, book1.id);
+  });
+
+  it('lists the most recently favourited first', async () => {
+    await request(app).put(`/api/books/${book2.id}/favorite`).set(ana.auth).expect(204);
+    const res = await favorites(ana);
+    assert.deepEqual(res.body.data.map((b) => b.id), [book2.id, book1.id]);
+  });
+
+  it('keeps favourites private to each user', async () => {
+    const res = await favorites(ben);
+    assert.equal(res.body.count, 0);
+  });
+
+  it('removes a favourite idempotently', async () => {
+    await request(app).delete(`/api/books/${book2.id}/favorite`).set(ana.auth).expect(204);
+    await request(app).delete(`/api/books/${book2.id}/favorite`).set(ana.auth).expect(204);
+    const res = await favorites(ana);
+    assert.deepEqual(res.body.data.map((b) => b.id), [book1.id]);
+  });
+
+  it('drops favourites when the book is deleted', async () => {
+    await request(app).delete(`/api/books/${book1.id}`).set(ana.auth).expect(204);
+    const res = await favorites(ana);
+    assert.equal(res.body.count, 0);
+  });
+});
+</script>
+  <p>Run <code>npm test</code>: six of the seven favourites tests fail, because the routes don't exist yet. That's the "red" step. Notice the one that <em>passes</em>: "returns 404 for a book that does not exist". Right now every unknown URL is a 404, so that test passes for the wrong reason. It only becomes meaningful alongside the others, which is why one test per rule beats one test per endpoint. <strong>Step 2, green:</strong> implement.</p>
+<script type="text/plain" class="code" data-title="src/db/migrations.js (append to the array)">
+  // ---- 3: favourites (make it 4 if you kept the notes migration from lesson 8) ----
+  `
+  CREATE TABLE favorites (
+    user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    book_id     INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    created_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    PRIMARY KEY (user_id, book_id)
+  );
+  `,
+</script>
+<script type="text/plain" class="code" data-file="src/services/favorites.service.js">
+import { db } from '../db/database.js';
+import { HttpError } from '../utils/httpError.js';
+import { getById } from './books.service.js';
+
+const statements = {
+  add: db.prepare('INSERT OR IGNORE INTO favorites (user_id, book_id) VALUES (?, ?)'),
+  remove: db.prepare('DELETE FROM favorites WHERE user_id = ? AND book_id = ?'),
+  list: db.prepare(`
+    SELECT b.* FROM favorites f
+    JOIN books b ON b.id = f.book_id
+    WHERE f.user_id = ?
+    ORDER BY f.created_at DESC, f.rowid DESC
+  `),
+};
+
+function assertBookExists(bookId) {
+  if (!getById(bookId)) throw new HttpError(404, `No book with id ${bookId}`);
+}
+
+export function add(userId, bookId) {
+  assertBookExists(bookId);
+  statements.add.run(userId, bookId);
+}
+
+export function remove(userId, bookId) {
+  assertBookExists(bookId);
+  statements.remove.run(userId, bookId);
+}
+
+// Reuse the books service's row mapping by reading each book through getById.
+// (Fine for small lists; a bigger app would export toBook and map the rows directly.)
+export function listFor(userId) {
+  return statements.list.all(userId).map((row) => getById(row.id));
+}
+</script>
+<script type="text/plain" class="code" data-file="src/controllers/favorites.controller.js">
+import * as favoritesService from '../services/favorites.service.js';
+
+export function add(req, res) {
+  favoritesService.add(req.user.id, req.validated.params.id);
+  res.status(204).end();
+}
+
+export function remove(req, res) {
+  favoritesService.remove(req.user.id, req.validated.params.id);
+  res.status(204).end();
+}
+
+export function list(req, res) {
+  const data = favoritesService.listFor(req.user.id);
+  res.json({ count: data.length, data });
+}
+</script>
+<script type="text/plain" class="code" data-file="src/routes/favorites.routes.js">
+import { Router } from 'express';
+import * as favorites from '../controllers/favorites.controller.js';
+import { requireAuth } from '../middleware/auth.js';
+
+export const favoritesRouter = Router();
+favoritesRouter.get('/', requireAuth, favorites.list);
+</script>
+  <p>Then wire it up. In <code>books.routes.js</code>, import the controller (<code>import * as favorites from '../controllers/favorites.controller.js';</code>) and add the two book-level routes. In <code>app.js</code>, import <code>favoritesRouter</code> and mount it:</p>
+<script type="text/plain" class="code" data-title="books.routes.js and app.js (additions)">
+// books.routes.js
+booksRouter.put('/:id/favorite', requireAuth, validate({ params: bookIdParams }), favorites.add);
+booksRouter.delete('/:id/favorite', requireAuth, validate({ params: bookIdParams }), favorites.remove);
+
+// app.js, next to the other routers
+app.use('/api/favorites', favoritesRouter);
+</script>
+  <p>Run <code>npm test</code> again: green. <strong>Step 3, refactor:</strong> with the tests as a safety net you can now change the implementation freely. Try exporting <code>toBook</code> from the books service and using it in <code>listFor</code>, then confirm the tests still pass.</p>
+  </div></details>
+</section>
+
+<h2 data-short="Check yourself">Check yourself</h2>
+<details><summary>Why can tests import app without calling listen()?</summary><div class="body"><p>supertest takes the Express app (a request handler function), starts it on a temporary internal port for each request, and closes it afterwards. That's only possible because <code>app.js</code> builds the app without starting it.</p></div></details>
+<details><summary>Why does each test file get an empty database, and why is that useful?</summary><div class="body"><p><code>DB_FILE=:memory:</code> creates a database in RAM, and the runner starts each test file in its own process. Every file starts from a known state, tests can't interfere across files, and your development data is never touched.</p></div></details>
+<details><summary>A test checks that a stranger's DELETE returns 403. Why also check that the book still exists?</summary><div class="body"><p>A buggy implementation could delete the book and <em>then</em> return 403. The status alone wouldn't catch that. Assert the outcome, not just the response code.</p></div></details>
+<details><summary>What's the "red" step in test-driven development for?</summary><div class="body"><p>Seeing the test fail first proves it can fail. A test that passes before the feature exists isn't testing the feature at all.</p></div></details>
+
+<nav id="lesson-foot" aria-label="Lesson navigation"></nav>
+</article>
+</main>
+</div>
+<script src="assets/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,576 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>7 · A real database with SQLite</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=JetBrains+Mono:wght@400;600&family=Outfit:wght@600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<header id="topbar"></header>
+<div class="shell">
+<nav class="sidebar" id="sidebar" aria-label="Lessons"></nav>
+<main>
+<article class="content">
+
+<header class="lesson-head">
+  <div class="kicker">Lesson 7 · about 60 minutes</div>
+  <h1>A real database with SQLite</h1>
+  <p class="lede">Every restart has wiped your data so far. Now the bookshelf gets a real SQL database. You'll write tables and queries, learn the one rule that prevents SQL injection, and see the payoff of lesson 5's layers: only the service file changes.</p>
+  <div class="learn">
+    <h4>You will learn</h4>
+    <ul><li>Tables, columns and constraints in SQL</li><li>Node's built-in SQLite module (<code>node:sqlite</code>)</li><li>Prepared statements, and why they stop SQL injection</li></ul>
+    <ul><li>Migrations: changing a schema without losing data</li><li>Mapping database rows to API objects</li><li>Turning a constraint violation into a <code>409</code></li></ul>
+  </div>
+</header>
+<ul class="toc" id="toc"></ul>
+
+<h2 data-short="Why SQLite">Why SQLite, and why it ships with Node</h2>
+<p><strong>SQLite</strong> is a complete SQL database stored in a single file. There's no server to install or run. It's used inside browsers, phones and countless applications, and it handles a small-to-medium API comfortably. Since version 22.13, Node includes it as the built-in module <code>node:sqlite</code>, so there's nothing to install.</p>
+<p>The SQL you learn here works almost unchanged in PostgreSQL and MySQL, which you'd reach for when many servers need to share one database. Only the connection code differs.</p>
+
+<h3>SQL in two minutes</h3>
+<script type="text/plain" class="code" data-lang="js" data-title="The four statements you'll use most (SQL, shown as comments)">
+// CREATE TABLE defines the columns and rules once:
+//   CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT NOT NULL, year INTEGER);
+//
+// INSERT adds a row:
+//   INSERT INTO books (title, year) VALUES ('Dune', 1965);
+//
+// SELECT reads rows; WHERE filters them; ORDER BY sorts them:
+//   SELECT id, title FROM books WHERE year >= 1950 ORDER BY year;
+//
+// UPDATE changes rows and DELETE removes them. Always with a WHERE,
+// or you'll change or delete EVERY row:
+//   UPDATE books SET year = 1966 WHERE id = 2;
+//   DELETE FROM books WHERE id = 2;
+</script>
+
+<h2 data-short="Injection">The one rule: never build SQL from strings</h2>
+<p>Before writing any database code, learn this, because it's the most common serious security bug in web applications. Here's a tempting but <strong>dangerous</strong> way to search books by title:</p>
+<script type="text/plain" class="code" data-title="DANGEROUS: do not write this">
+// The user's input is pasted straight into the SQL text.
+const title = req.query.title;
+const rows = db.prepare(`SELECT * FROM books WHERE title = '${title}'`).all();
+
+// With ?title=Dune the SQL is:
+//   SELECT * FROM books WHERE title = 'Dune'                  <- fine
+//
+// But an attacker sends ?title=' OR '1'='1 and the SQL becomes:
+//   SELECT * FROM books WHERE title = '' OR '1'='1'           <- every row!
+//
+// Worse inputs can read other tables (like users and password hashes)
+// or delete data. The database can't tell your SQL from theirs, because
+// you merged them into one string. This is SQL INJECTION.
+</script>
+<p>The fix is a <strong>placeholder</strong>. You write <code>?</code> where a value goes and pass the value separately. The database treats it strictly as data, never as SQL, whatever characters it contains:</p>
+<script type="text/plain" class="code" data-title="SAFE: placeholders">
+const rows = db.prepare('SELECT * FROM books WHERE title = ?').all(req.query.title);
+// The input ' OR '1'='1 is now just a strange title that matches nothing.
+</script>
+<div class="warn"><b>The rule</b><p>Every value that comes from outside your code (body, query, params, headers) goes through a <code>?</code> placeholder. No exceptions. Placeholders only work for <em>values</em>, though: table and column names can't be placeholders. When those must vary, pick them from a fixed list in your code, as <code>update()</code> does below.</p></div>
+
+<h2 data-short="Setup">Configure the database file</h2>
+<p>Continue in <code>bookshelf-api</code>. Add one setting to <code>.env</code> and to <code>.env.example</code>:</p>
+<script type="text/plain" class="code" data-lang="env" data-file=".env">
+PORT=3000
+API_KEY=dev-secret-key
+# Where SQLite keeps its file. The special value :memory: means
+# "a temporary database in RAM", which lesson 10 uses for tests.
+DB_FILE=data/bookshelf.db
+</script>
+<script type="text/plain" class="code" data-lang="env" data-file=".env.example">
+PORT=3000
+API_KEY=change-me
+DB_FILE=data/bookshelf.db
+</script>
+<script type="text/plain" class="code" data-file="src/config.js">
+function required(name) {
+  const value = process.env[name];
+  if (!value) {
+    throw new Error(`Missing environment variable ${name}. Copy .env.example to .env and fill it in.`);
+  }
+  return value;
+}
+
+export const config = {
+  env: process.env.NODE_ENV ?? 'development',
+  port: Number(process.env.PORT ?? 3000),
+  apiKey: required('API_KEY'),
+  // New: the database file, with a sensible default.
+  dbFile: process.env.DB_FILE ?? 'data/bookshelf.db',
+};
+</script>
+<p><code>data/</code> is already in your <code>.gitignore</code> from lesson 5: database files are data, not code.</p>
+
+<h2 data-short="Migrations">Migrations: the schema's history</h2>
+<p>Your tables will change over time. Lesson 8 adds users, for example. You can't just edit <code>CREATE TABLE</code> and rerun it, because the table already exists and holds data. Instead, you keep an ordered list of changes called <strong>migrations</strong>, and the database remembers how many it has already applied.</p>
+<p>Make a <code>src/db</code> folder and create:</p>
+<script type="text/plain" class="code" data-file="src/db/migrations.js">
+// ------------------------------------------------------------
+// src/db/migrations.js — every change to the database schema, in order.
+//
+// RULES:
+//  - Never edit or reorder a migration once it has run anywhere.
+//  - To change the schema, APPEND a new entry to the end of the array.
+// The database stores how many entries it has applied (see database.js),
+// so on startup only the new ones run.
+// ------------------------------------------------------------
+export const migrations = [
+  // ---- 1: the books table ----
+  `
+  CREATE TABLE books (
+    -- INTEGER PRIMARY KEY: SQLite assigns 1, 2, 3... automatically.
+    -- AUTOINCREMENT guarantees ids of deleted rows are never reused.
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+
+    -- NOT NULL: the database itself refuses rows without these.
+    -- Validation in Zod is the first line of defence; constraints are the last.
+    title       TEXT    NOT NULL,
+    author      TEXT    NOT NULL,
+
+    -- No NOT NULL: these may be empty (NULL).
+    year        INTEGER,
+    genre       TEXT,
+
+    -- Timestamps in ISO 8601 format, e.g. 2026-12-04T09:15:02.113Z,
+    -- filled in automatically when a row is inserted.
+    created_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+
+    -- A business rule enforced by the database: the same title by the same
+    -- author can only be on the shelf once.
+    UNIQUE (title, author)
+  );
+
+  -- An index makes "WHERE genre = ?" fast even with millions of rows,
+  -- like the index at the back of a book.
+  CREATE INDEX books_genre_idx ON books (genre);
+  `,
+];
+</script>
+
+<h2 data-short="Connection">Opening the database</h2>
+<script type="text/plain" class="code" data-file="src/db/database.js">
+// ------------------------------------------------------------
+// src/db/database.js — open the database once, bring its schema up to
+// date, and export the connection for services to use.
+// ------------------------------------------------------------
+import { DatabaseSync } from 'node:sqlite';
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { config } from '../config.js';
+import { migrations } from './migrations.js';
+
+// Make sure the folder exists (data/), unless we're using an in-memory DB.
+if (config.dbFile !== ':memory:') {
+  mkdirSync(dirname(config.dbFile), { recursive: true });
+}
+
+// Open (or create) the database file. "Sync" means each query runs and
+// returns its result immediately, with no await. SQLite is so fast for
+// typical API queries that this is simpler and perfectly fine.
+export const db = new DatabaseSync(config.dbFile);
+
+// Enforce foreign keys (relations between tables, used from lesson 8 on).
+db.exec('PRAGMA foreign_keys = ON');
+// WAL mode lets reads happen while a write is in progress: better for servers.
+db.exec('PRAGMA journal_mode = WAL');
+
+// ---------- migrations ----------
+function migrate() {
+  // user_version is a number SQLite stores inside the file for us to use.
+  // We use it as "how many migrations have been applied". A new DB starts at 0.
+  const { user_version: applied } = db.prepare('PRAGMA user_version').get();
+
+  for (let i = applied; i < migrations.length; i++) {
+    // A TRANSACTION makes several statements all-or-nothing. If migration
+    // number i fails halfway, ROLLBACK undoes its partial changes, and
+    // user_version stays where it was.
+    db.exec('BEGIN');
+    try {
+      db.exec(migrations[i]);
+      db.exec(`PRAGMA user_version = ${i + 1}`);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err; // a broken migration must stop the app from starting
+    }
+  }
+}
+
+// ---------- sample data for development ----------
+const SAMPLE_BOOKS = [
+  ['The Hobbit', 'J.R.R. Tolkien', 1937, 'fantasy'],
+  ['Dune', 'Frank Herbert', 1965, 'sci-fi'],
+  ['Pride and Prejudice', 'Jane Austen', 1813, 'classic'],
+  ['Neuromancer', 'William Gibson', 1984, 'sci-fi'],
+  ['A Wizard of Earthsea', 'Ursula K. Le Guin', 1968, 'fantasy'],
+  ['The Left Hand of Darkness', 'Ursula K. Le Guin', 1969, 'sci-fi'],
+  ['Frankenstein', 'Mary Shelley', 1818, 'classic'],
+];
+
+function seed() {
+  const { count } = db.prepare('SELECT COUNT(*) AS count FROM books').get();
+  if (count > 0) return; // only fill an EMPTY database
+
+  const insert = db.prepare('INSERT INTO books (title, author, year, genre) VALUES (?, ?, ?, ?)');
+  db.exec('BEGIN');
+  for (const book of SAMPLE_BOOKS) insert.run(...book); // ...book spreads the 4 values into the 4 ?s
+  db.exec('COMMIT');
+}
+
+migrate();
+// Tests (lesson 10) want an empty database they control, so only seed in development.
+if (config.env === 'development') seed();
+</script>
+
+<h2 data-short="New service">The new service</h2>
+<p>This is the only file in the app that changes its <em>behaviour</em>. Compare it with lesson 5's version: the exported functions, their parameters and return values are identical, so the controller can't tell the difference.</p>
+<script type="text/plain" class="code" data-file="src/services/books.service.js">
+// ------------------------------------------------------------
+// src/services/books.service.js — books, now stored in SQLite.
+// Same functions, same inputs, same outputs as before.
+// ------------------------------------------------------------
+import { db } from '../db/database.js';
+import { HttpError } from '../utils/httpError.js';
+
+// The database uses snake_case column names (created_at); JSON APIs
+// usually use camelCase (createdAt). Convert in exactly one place.
+function toBook(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    title: row.title,
+    author: row.author,
+    year: row.year,           // null when unknown
+    genre: row.genre,         // null when unknown
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+// Prepared once when the module loads, reused on every call.
+// Preparing means SQLite parses and plans the SQL a single time.
+const statements = {
+  getById: db.prepare('SELECT * FROM books WHERE id = ?'),
+  insert: db.prepare('INSERT INTO books (title, author, year, genre) VALUES (?, ?, ?, ?)'),
+  remove: db.prepare('DELETE FROM books WHERE id = ?'),
+};
+
+// SQLite reports a broken UNIQUE rule with extended error code 2067.
+const isUniqueViolation = (err) => err.code === 'ERR_SQLITE_ERROR' && err.errcode === 2067;
+
+export function list({ genre, author, minYear, q } = {}) {
+  // Build the WHERE clause from the filters that were actually sent.
+  // The SQL text only ever contains FIXED strings written here, plus ?s.
+  // User values go into `params`, never into the SQL text.
+  const conditions = [];
+  const params = [];
+
+  if (genre) {
+    conditions.push('genre = ?');
+    params.push(genre);
+  }
+  if (author) {
+    // LIKE with % wildcards = "contains". SQLite's LIKE ignores upper/lower case for A-Z.
+    conditions.push('author LIKE ?');
+    params.push(`%${author}%`);
+  }
+  if (minYear !== undefined) {
+    conditions.push('year >= ?');
+    params.push(minYear);
+  }
+  if (q) {
+    conditions.push('title LIKE ?');
+    params.push(`%${q}%`);
+  }
+
+  const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  // .all(...params) fills the ?s in order and returns an array of rows.
+  const rows = db.prepare(`SELECT * FROM books ${where} ORDER BY id`).all(...params);
+  return rows.map(toBook);
+}
+
+export function getById(id) {
+  // .get() returns the first row, or undefined if there is none.
+  return toBook(statements.getById.get(id));
+}
+
+export function create({ title, author, year = null, genre = null }) {
+  try {
+    // .run() is for statements that don't return rows (INSERT/UPDATE/DELETE).
+    // It reports lastInsertRowid (the new id) and changes (rows affected).
+    const result = statements.insert.run(title, author, year, genre);
+    return getById(Number(result.lastInsertRowid));
+  } catch (err) {
+    if (isUniqueViolation(err)) {
+      throw new HttpError(409, `"${title}" by ${author} is already on the shelf`);
+    }
+    throw err; // anything else is unexpected: let the error handler log it
+  }
+}
+
+// Which JSON fields may be updated, and which column each maps to.
+// Column names can't be ? placeholders, so this fixed map is what keeps
+// the dynamic SQL below safe: only names written here can appear in it.
+const UPDATABLE_COLUMNS = { title: 'title', author: 'author', year: 'year', genre: 'genre' };
+
+export function update(id, changes) {
+  const assignments = [];
+  const params = [];
+
+  for (const [field, value] of Object.entries(changes)) {
+    const column = UPDATABLE_COLUMNS[field];
+    if (!column) continue;              // unknown field: ignore it
+    assignments.push(`${column} = ?`);
+    params.push(value);
+  }
+  if (assignments.length === 0) return getById(id);
+
+  assignments.push(`updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`);
+
+  try {
+    const result = db
+      .prepare(`UPDATE books SET ${assignments.join(', ')} WHERE id = ?`)
+      .run(...params, id);
+    if (result.changes === 0) return null;   // no row had that id
+  } catch (err) {
+    if (isUniqueViolation(err)) throw new HttpError(409, 'Another book already has this title and author');
+    throw err;
+  }
+  return getById(id);
+}
+
+export function remove(id) {
+  // changes = number of rows deleted: 1 if it existed, 0 if not.
+  return statements.remove.run(id).changes > 0;
+}
+</script>
+
+<p>Nothing else changes. Not the controller, not the routes, not <code>app.js</code>. The database opens the first time <code>books.service.js</code> imports it.</p>
+
+<h2 data-short="Run it">Run it, restart it, keep your data</h2>
+<ol class="steps">
+  <li><p>Start the server. A <code>data/</code> folder appears containing <code>bookshelf.db</code>, plus two helper files SQLite uses in WAL mode. List the books: all seven samples are there, with <code>createdAt</code> timestamps.</p></li>
+  <li><p>Create a book, then <strong>stop the server and start it again</strong>. The book is still there. That's the whole point of this lesson.</p>
+<div class="tabs">
+<script type="text/plain" class="code" data-lang="ps" data-tab="PowerShell">
+$key = @{ 'X-API-Key' = 'dev-secret-key' }
+$body = @{ title = 'The Dispossessed'; author = 'Ursula K. Le Guin'; year = 1974; genre = 'sci-fi' } | ConvertTo-Json
+Invoke-RestMethod http://localhost:3000/api/books -Method Post -ContentType 'application/json' -Body $body -Headers $key
+
+# Same request again: the UNIQUE rule makes it a 409 Conflict
+Invoke-RestMethod http://localhost:3000/api/books -Method Post -ContentType 'application/json' -Body $body -Headers $key -SkipHttpErrorCheck | ConvertTo-Json -Depth 5
+
+# Filters now run as SQL
+Invoke-RestMethod "http://localhost:3000/api/books?author=guin&minYear=1969" | ConvertTo-Json -Depth 5
+
+# The injection attempt from earlier is harmless: it's just a strange search term
+Invoke-RestMethod "http://localhost:3000/api/books?q=%27%20OR%20%271%27%3D%271" | ConvertTo-Json -Depth 5
+</script>
+<script type="text/plain" class="code" data-lang="sh" data-tab="curl">
+curl -X POST http://localhost:3000/api/books -H "X-API-Key: dev-secret-key" \
+  -H "Content-Type: application/json" \
+  -d '{"title":"The Dispossessed","author":"Ursula K. Le Guin","year":1974,"genre":"sci-fi"}'
+
+# Same request again: the UNIQUE rule makes it a 409 Conflict
+curl -i -X POST http://localhost:3000/api/books -H "X-API-Key: dev-secret-key" \
+  -H "Content-Type: application/json" \
+  -d '{"title":"The Dispossessed","author":"Ursula K. Le Guin","year":1974,"genre":"sci-fi"}'
+
+# Filters now run as SQL
+curl "http://localhost:3000/api/books?author=guin&minYear=1969"
+
+# The injection attempt from earlier is harmless: it's just a strange search term
+curl "http://localhost:3000/api/books?q=%27%20OR%20%271%27%3D%271"
+</script>
+</div>
+  <p>The injection request returns <code>{"count":0,"data":[]}</code>. The input was compared as text, exactly as intended.</p></li>
+  <li><p>Look inside the database directly. This one-liner uses the same <code>node:sqlite</code> module (stop the server first if you get "database is locked"):</p>
+<script type="text/plain" class="code" data-lang="sh" data-title="Terminal (PowerShell or bash)">
+node -e "const { DatabaseSync } = require('node:sqlite'); const db = new DatabaseSync('data/bookshelf.db'); console.table(db.prepare('SELECT id, title, year, created_at FROM books').all())"
+</script>
+  <p>For a visual view, VS Code extensions such as <em>SQLite Viewer</em> open <code>.db</code> files as tables.</p></li>
+  <li><p>Want a clean slate? Stop the server and delete the <code>data</code> folder. The next start creates a fresh database, runs the migrations and seeds it again.</p></li>
+</ol>
+
+<h2 data-short="Line by line">The important lines, explained</h2>
+<ul class="lines">
+  <li><code>new DatabaseSync(file)</code><span>Opens the file, or creates it if it doesn't exist. One connection for the whole app, shared by importing <code>db</code>.</span></li>
+  <li><code>db.exec(sql)</code><span>Runs SQL that has no placeholders and returns nothing: schema changes, PRAGMAs, BEGIN/COMMIT.</span></li>
+  <li><code>db.prepare(sql)</code><span>Compiles SQL with <code>?</code> placeholders into a statement you can run many times.</span></li>
+  <li><code>.get()</code> / <code>.all()</code> / <code>.run()</code><span>One row (or <code>undefined</code>), all rows (an array), or "just do it" (returns <code>changes</code> and <code>lastInsertRowid</code>).</span></li>
+  <li><code>PRAGMA user_version</code><span>A free integer stored in the file. Using it to count applied migrations is a common, simple approach. Bigger projects use migration tools that work the same way.</span></li>
+  <li><code>BEGIN</code> … <code>COMMIT</code> / <code>ROLLBACK</code><span>A transaction: everything inside succeeds together or fails together. Use one whenever several writes must stay consistent.</span></li>
+  <li><code>UNIQUE (title, author)</code> → <code>409</code><span>The database enforces the rule even if two requests arrive at the same instant. Checking with a SELECT first, then inserting, would leave a gap where both requests pass the check.</span></li>
+  <li><code>toBook(row)</code><span>Your API's JSON doesn't have to mirror your table. Mapping in one function lets you rename columns later without breaking clients.</span></li>
+</ul>
+
+<section class="scenario" id="scenario">
+  <span class="badge">Scenario</span>
+  <h2 data-short="Scenario">Reader reviews</h2>
+  <p class="story">The bookshelf is popular, and readers want to leave reviews with star ratings. The product owner also wants each book page to show its average rating. You'll design a new table related to books, add a nested resource, and calculate averages in SQL.</p>
+  <div class="note"><b>Before you start</b><p>Make a copy of your project folder for this scenario, for example <code>bookshelf-reviews</code>. Lesson 8 continues from the lesson's main code, and keeping the copy separate avoids mixing in reviews by accident.</p></div>
+  <h3>Requirements</h3>
+  <ul class="reqs">
+    <li>Add migration 2: a <code>reviews</code> table with <code>id</code>, <code>book_id</code> (a foreign key to <code>books</code>, deleted together with its book), <code>reviewer</code> (text), <code>rating</code> (whole number 1–5, enforced by the database with <code>CHECK</code>), optional <code>comment</code> (up to 500 characters) and <code>created_at</code>.</li>
+    <li>One review per reviewer per book: a second review by the same reviewer on the same book gives <code>409</code>.</li>
+    <li><code>GET /api/books/:id/reviews</code> lists a book's reviews, newest first. <code>POST</code> to the same path adds one (<code>201</code>, requires the API key). <code>DELETE /api/books/:id/reviews/:reviewId</code> removes one (<code>204</code>, requires the API key).</li>
+    <li>All of these return <code>404</code> if the book doesn't exist.</li>
+    <li><code>GET /api/books/:id</code> includes <code>"rating": { "average": 4.5, "count": 2 }</code>, with the average rounded to one decimal, or <code>"average": null</code> when there are no reviews.</li>
+    <li>Deleting a book deletes its reviews automatically.</li>
+  </ul>
+  <details><summary>Hint 1: the foreign key</summary><div class="body"><p><code>book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE</code>. "Cascade" means deleting the book deletes rows that point to it. It only works because <code>database.js</code> runs <code>PRAGMA foreign_keys = ON</code>.</p></div></details>
+  <details><summary>Hint 2: average and count in one query</summary><div class="body"><p><code>SELECT ROUND(AVG(rating), 1) AS average, COUNT(*) AS count FROM reviews WHERE book_id = ?</code>. <code>AVG</code> of no rows is <code>NULL</code>, which becomes <code>null</code> in JavaScript, exactly what the requirement asks for.</p></div></details>
+  <details><summary>Hint 3: mounting the reviews router</summary><div class="body"><p>In <code>books.routes.js</code>: <code>booksRouter.use('/:id/reviews', reviewsRouter)</code>, with <code>Router({ mergeParams: true })</code> in the reviews router so it can read <code>req.params.id</code>.</p></div></details>
+  <details class="solution"><summary>Show a reference solution</summary><div class="body">
+  <p>Append the second migration to the array in <code>src/db/migrations.js</code>:</p>
+<script type="text/plain" class="code" data-title="src/db/migrations.js (append to the array)">
+  // ---- 2: reviews ----
+  `
+  CREATE TABLE reviews (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    book_id     INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    reviewer    TEXT    NOT NULL,
+    rating      INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 5),
+    comment     TEXT    CHECK (comment IS NULL OR length(comment) <= 500),
+    created_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    UNIQUE (book_id, reviewer)
+  );
+  CREATE INDEX reviews_book_idx ON reviews (book_id);
+  `,
+</script>
+<script type="text/plain" class="code" data-file="src/schemas/reviews.schema.js">
+import { z } from 'zod';
+
+export const reviewParams = z.object({
+  id: z.coerce.number().int().positive(),                  // the book id
+  reviewId: z.coerce.number().int().positive().optional(), // only on DELETE
+});
+
+export const createReviewBody = z.object({
+  reviewer: z.string().trim().min(1).max(60),
+  rating: z.number().int().min(1).max(5),
+  comment: z.string().trim().max(500).optional(),
+});
+</script>
+<script type="text/plain" class="code" data-file="src/services/reviews.service.js">
+import { db } from '../db/database.js';
+import { HttpError } from '../utils/httpError.js';
+
+const toReview = (row) => ({
+  id: row.id,
+  bookId: row.book_id,
+  reviewer: row.reviewer,
+  rating: row.rating,
+  comment: row.comment,
+  createdAt: row.created_at,
+});
+
+const statements = {
+  bookExists: db.prepare('SELECT 1 FROM books WHERE id = ?'),
+  list: db.prepare('SELECT * FROM reviews WHERE book_id = ? ORDER BY created_at DESC, id DESC'),
+  getById: db.prepare('SELECT * FROM reviews WHERE id = ?'),
+  insert: db.prepare('INSERT INTO reviews (book_id, reviewer, rating, comment) VALUES (?, ?, ?, ?)'),
+  remove: db.prepare('DELETE FROM reviews WHERE id = ? AND book_id = ?'),
+  summary: db.prepare('SELECT ROUND(AVG(rating), 1) AS average, COUNT(*) AS count FROM reviews WHERE book_id = ?'),
+};
+
+function assertBookExists(bookId) {
+  if (!statements.bookExists.get(bookId)) throw new HttpError(404, `No book with id ${bookId}`);
+}
+
+export function listForBook(bookId) {
+  assertBookExists(bookId);
+  return statements.list.all(bookId).map(toReview);
+}
+
+export function create(bookId, { reviewer, rating, comment = null }) {
+  assertBookExists(bookId);
+  try {
+    const { lastInsertRowid } = statements.insert.run(bookId, reviewer, rating, comment);
+    return toReview(statements.getById.get(Number(lastInsertRowid)));
+  } catch (err) {
+    if (err.code === 'ERR_SQLITE_ERROR' && err.errcode === 2067) {
+      throw new HttpError(409, `${reviewer} has already reviewed this book`);
+    }
+    throw err;
+  }
+}
+
+export function remove(bookId, reviewId) {
+  assertBookExists(bookId);
+  // "AND book_id = ?" stops /books/1/reviews/99 from deleting a review of another book.
+  if (statements.remove.run(reviewId, bookId).changes === 0) {
+    throw new HttpError(404, `Book ${bookId} has no review ${reviewId}`);
+  }
+}
+
+export function summaryFor(bookId) {
+  const { average, count } = statements.summary.get(bookId);
+  return { average, count };
+}
+</script>
+<script type="text/plain" class="code" data-file="src/controllers/reviews.controller.js">
+import * as reviewsService from '../services/reviews.service.js';
+
+export function list(req, res) {
+  const data = reviewsService.listForBook(req.validated.params.id);
+  res.json({ count: data.length, data });
+}
+
+export function create(req, res) {
+  const review = reviewsService.create(req.validated.params.id, req.validated.body);
+  res.status(201).json(review);
+}
+
+export function remove(req, res) {
+  reviewsService.remove(req.validated.params.id, req.validated.params.reviewId);
+  res.status(204).end();
+}
+</script>
+<script type="text/plain" class="code" data-file="src/routes/reviews.routes.js">
+import { Router } from 'express';
+import * as reviews from '../controllers/reviews.controller.js';
+import { requireApiKey } from '../middleware/requireApiKey.js';
+import { validate } from '../middleware/validate.js';
+import { reviewParams, createReviewBody } from '../schemas/reviews.schema.js';
+
+export const reviewsRouter = Router({ mergeParams: true });
+
+reviewsRouter.get('/', validate({ params: reviewParams }), reviews.list);
+reviewsRouter.post('/', requireApiKey, validate({ params: reviewParams, body: createReviewBody }), reviews.create);
+reviewsRouter.delete('/:reviewId', requireApiKey, validate({ params: reviewParams }), reviews.remove);
+</script>
+  <p>Mount it in <code>books.routes.js</code> by adding <code>import { reviewsRouter } from './reviews.routes.js';</code> and <code>booksRouter.use('/:id/reviews', reviewsRouter);</code>. Then add the rating to <code>getOne</code> in <code>books.controller.js</code>:</p>
+<script type="text/plain" class="code" data-title="src/controllers/books.controller.js (changes)">
+import * as reviewsService from '../services/reviews.service.js';
+
+export function getOne(req, res) {
+  const { id } = req.validated.params;
+  const book = booksService.getById(id);
+  if (!book) throw new HttpError(404, `No book with id ${id}`);
+  res.json({ ...book, rating: reviewsService.summaryFor(id) });
+}
+</script>
+  <p><strong>Test the cascade:</strong> add two reviews to a book, delete the book, then run the one-liner from step 3 with <code>SELECT * FROM reviews</code>. They're gone.</p>
+  </div></details>
+</section>
+
+<h2 data-short="Check yourself">Check yourself</h2>
+<details><summary>What makes db.prepare('… WHERE title = ?').all(input) safe when the template-string version isn't?</summary><div class="body"><p>The SQL text and the value travel separately. SQLite compiles the SQL first, then binds the value strictly as data, so quotes or SQL keywords inside the input can't change the query.</p></div></details>
+<details><summary>You need to add a "pages" column to books. What do you do?</summary><div class="body"><p>Append a new migration, such as <code>ALTER TABLE books ADD COLUMN pages INTEGER;</code>, to the end of the array. Never edit migration 1, because databases that already ran it won't run it again.</p></div></details>
+<details><summary>Why rely on a UNIQUE constraint instead of first SELECTing to check for duplicates?</summary><div class="body"><p>Two requests can both run the SELECT, both see "no duplicate", and both insert. The constraint is checked atomically by the database at insert time, so the second insert always fails.</p></div></details>
+<details><summary>Which files changed in this lesson, and why didn't the controller need to?</summary><div class="body"><p>Config, the new <code>db/</code> files and the service. The service kept the same function signatures and return values, and the controller only depends on those.</p></div></details>
+
+<nav id="lesson-foot" aria-label="Lesson navigation"></nav>
+</article>
+</main>
+</div>
+<script src="assets/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,550 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4 · Middleware: the pipeline</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=JetBrains+Mono:wght@400;600&family=Outfit:wght@600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<header id="topbar"></header>
+<div class="shell">
+<nav class="sidebar" id="sidebar" aria-label="Lessons"></nav>
+<main>
+<article class="content">
+
+<header class="lesson-head">
+  <div class="kicker">Lesson 4 · about 50 minutes</div>
+  <h1>Middleware: the pipeline</h1>
+  <p class="lede">Express is, at its core, a list of functions that each request passes through in order. Those functions are called middleware. Once you understand them, everything else in Express (JSON parsing, logging, authentication, error handling) is just another function in the list.</p>
+  <div class="learn">
+    <h4>You will learn</h4>
+    <ul><li>The <code>(req, res, next)</code> signature and the four things middleware can do</li><li>Why the order of <code>app.use()</code> calls matters</li><li>Global, path-scoped and route-level middleware</li></ul>
+    <ul><li>Writing a logger, a request id, an API key guard and a loader</li><li>Middleware factories: functions that build middleware</li><li>Serving a web page with <code>express.static</code></li></ul>
+  </div>
+</header>
+<ul class="toc" id="toc"></ul>
+
+<h2 data-short="The idea">The pipeline idea</h2>
+<p>Think of an airport. Every passenger goes through the same checkpoints in the same order: check-in, security, passport control, then the gate. At any checkpoint, staff can let you through, add a stamp to your passport, or stop you and send you home.</p>
+<p>An Express app works the same way. Every request walks down the list of middleware in the order you registered them. Each middleware function receives <code>req</code>, <code>res</code> and <code>next</code>, and does one of these four things:</p>
+<div class="scroll"><table class="tbl">
+  <tr><th>It can…</th><th>Example</th><th>How</th></tr>
+  <tr><td>Run some code, then pass the request on</td><td>Log the request</td><td><code>console.log(…); next();</code></td></tr>
+  <tr><td>Change <code>req</code> or <code>res</code>, then pass it on</td><td>Attach <code>req.user</code>, set a header</td><td><code>req.user = …; next();</code></td></tr>
+  <tr><td>End the request right here</td><td>Reject a missing API key</td><td><code>return res.status(401).json(…)</code></td></tr>
+  <tr><td>Report an error</td><td>Database is down</td><td><code>next(error)</code> (lesson 6)</td></tr>
+</table></div>
+<p>A middleware that does <strong>neither</strong> <code>next()</code> nor a response leaves the request hanging forever. That's the same bug you saw in lesson 1.</p>
+
+<div class="why"><b>Route handlers are middleware too</b><p><code>app.get('/api/books', handler)</code> registers a middleware that only runs for <code>GET /api/books</code>. It's usually the last stop because it sends the response and doesn't call <code>next()</code>. And <code>express.json()</code>, which you used in lesson 3, is simply a middleware written by the Express team.</p></div>
+
+<h3>The smallest possible example</h3>
+<p>Before the real code, here's the mechanism with nothing else around it. Read it and predict the console output for a request to <code>/hello</code>:</p>
+<script type="text/plain" class="code" data-file="order-demo.js (for reading)">
+app.use((req, res, next) => {
+  console.log('1. first middleware');
+  next();                              // hand over to the next function in the list
+  console.log('4. back in the first one, after the rest finished');
+});
+
+app.use((req, res, next) => {
+  console.log('2. second middleware');
+  next();
+});
+
+app.get('/hello', (req, res) => {
+  console.log('3. route handler');
+  res.send('hi');                      // ends the response; no next() here
+});
+</script>
+<p>It prints 1, 2, 3, 4 in that order. <code>next()</code> is an ordinary function call: it runs the rest of the pipeline, then returns to the line after it. Most middleware calls <code>next()</code> as its last line, so you rarely notice.</p>
+
+<h2 data-short="Kinds">Where middleware can be attached</h2>
+<script type="text/plain" class="code" data-title="Four ways to register middleware">
+// 1. GLOBAL: runs for every request, whatever the method or path.
+app.use(logger);
+
+// 2. PATH-SCOPED: runs for every request whose path STARTS with /api
+//    (/api, /api/books, /api/books/7 ...), whatever the method.
+app.use('/api', noCache);
+
+// 3. ROUTE-LEVEL: runs only for this method + path, before the handler.
+//    You can list as many as you like; they run left to right.
+app.delete('/api/books/:id', requireApiKey, loadBook, deleteHandler);
+
+// 4. BUILT-IN / THIRD-PARTY: middleware other people wrote.
+app.use(express.json());              // built into Express
+app.use(express.static('public'));    // built into Express: serves files from a folder
+app.use(morgan('dev'));               // from npm (npm install morgan)
+</script>
+
+<h2 data-short="The code">The bookshelf, with middleware</h2>
+<p>This version of the bookshelf API adds five middleware functions you'll reuse in some form in every project. To keep the focus on middleware, it has list, read, create, update and delete, with shorter validation than lesson 3.</p>
+<p>Create a <code>lesson-04</code> folder with the usual setup. Then add a <code>public</code> folder; the page inside it comes after the server code.</p>
+
+<script type="text/plain" class="code" data-file="server.js">
+import express from 'express';
+// randomUUID creates unique ids like "3b241101-e2bb-4255-8caf-4136c566a962".
+// It's built into Node, no install needed.
+import { randomUUID } from 'node:crypto';
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+// The API key that write requests must send. Lesson 5 moves this into a
+// .env file; real secrets never belong in source code.
+const API_KEY = process.env.API_KEY || 'dev-secret-key';
+
+const books = [
+  { id: 1, title: 'The Hobbit', author: 'J.R.R. Tolkien', year: 1937 },
+  { id: 2, title: 'Dune', author: 'Frank Herbert', year: 1965 },
+  { id: 3, title: 'Pride and Prejudice', author: 'Jane Austen', year: 1813 },
+];
+let nextId = 4;
+
+// ============================================================
+// MIDDLEWARE DEFINITIONS
+// Every middleware has the same shape: (req, res, next) => { ... }
+// ============================================================
+
+// 1) REQUEST ID — give every request a unique id.
+//    When something goes wrong, a client can send you this id and you can
+//    find the exact request in your logs. Production APIs nearly all do this.
+function requestId(req, res, next) {
+  // Reuse the caller's id if it sent one (useful when services call each
+  // other), otherwise make a new one.
+  req.id = req.get('X-Request-Id') || randomUUID();
+
+  // Echo it back as a response header so the client can see it.
+  res.set('X-Request-Id', req.id);
+
+  next(); // done here; continue down the pipeline
+}
+
+// 2) LOGGER — print one line per request: method, URL, status, time taken.
+function logger(req, res, next) {
+  const start = performance.now(); // a high-precision clock, in milliseconds
+
+  // We can't log the status code yet, because the route hasn't run!
+  // So we register a callback for the 'finish' event, which Node fires
+  // after the response has been completely sent.
+  res.on('finish', () => {
+    const ms = (performance.now() - start).toFixed(1);
+    console.log(`${req.method} ${req.originalUrl} -> ${res.statusCode} (${ms} ms) [${req.id}]`);
+  });
+
+  next(); // call next() NOW; the callback above runs later, at the end
+}
+
+// 3) API KEY GUARD — only callers who know the key may change data.
+//    This is a simple stand-in for real logins, which arrive in lesson 8.
+function requireApiKey(req, res, next) {
+  const key = req.get('X-API-Key');
+
+  if (key !== API_KEY) {
+    // 401 = "I don't know who you are". We stop the pipeline by responding
+    // and NOT calling next(). The route handler never runs.
+    return res.status(401).json({ error: 'A valid X-API-Key header is required' });
+  }
+
+  next(); // key is fine; let the request continue
+}
+
+// 4) REQUIRE JSON — refuse bodies that aren't JSON instead of silently
+//    ignoring them (remember the "missing Content-Type" bug from lesson 3).
+function requireJson(req, res, next) {
+  // req.is() checks the request's Content-Type header.
+  if (!req.is('application/json')) {
+    // 415 Unsupported Media Type: "I can't read the format you sent".
+    return res.status(415).json({ error: 'Send the body as JSON with Content-Type: application/json' });
+  }
+  next();
+}
+
+// 5) LOAD BOOK — find the book named by :id and attach it to req.
+//    This replaces the "parse id, find it, 400 or 404" lines we kept
+//    repeating in lesson 3. Write it once, reuse it on every :id route.
+function loadBook(req, res, next) {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) {
+    return res.status(400).json({ error: 'Book id must be a positive whole number' });
+  }
+
+  const index = books.findIndex((b) => b.id === id);
+  if (index === -1) {
+    return res.status(404).json({ error: `No book with id ${id}` });
+  }
+
+  // Attach what we found to req. Everything after this point in the
+  // pipeline (the route handler) can simply read req.book.
+  req.book = books[index];
+  req.bookIndex = index;
+  next();
+}
+
+// ============================================================
+// REGISTER GLOBAL MIDDLEWARE — ORDER MATTERS
+// ============================================================
+app.use(requestId);   // first, so every later step (including the logger) has req.id
+app.use(logger);      // early, so it times everything that comes after
+app.use(express.json());
+
+// Serve the files in ./public: GET / returns public/index.html.
+// If a matching file exists, the response is sent here and the pipeline
+// stops. If not, static calls next() and the request continues to the API routes.
+app.use(express.static('public'));
+
+// Path-scoped: everything under /api must never be cached by browsers,
+// because the data changes. Written inline, since it's tiny.
+app.use('/api', (req, res, next) => {
+  res.set('Cache-Control', 'no-store');
+  next();
+});
+
+// ============================================================
+// ROUTES — notice how short they become
+// ============================================================
+app.get('/api/books', (req, res) => {
+  res.json({ count: books.length, data: books });
+});
+
+// loadBook runs first; by the time the handler runs, req.book exists.
+app.get('/api/books/:id', loadBook, (req, res) => {
+  res.json(req.book);
+});
+
+// Middleware runs left to right: key check, then JSON check, then handler.
+// The key check is FIRST on purpose: strangers shouldn't even learn
+// whether their body format was right.
+app.post('/api/books', requireApiKey, requireJson, (req, res) => {
+  // `?? {}` covers a JSON Content-Type with an empty body.
+  const { title, author, year } = req.body ?? {};
+  if (typeof title !== 'string' || !title.trim() || typeof author !== 'string' || !author.trim()) {
+    return res.status(400).json({ error: 'title and author are required strings' });
+  }
+  const book = { id: nextId++, title: title.trim(), author: author.trim() };
+  if (Number.isInteger(year)) book.year = year;
+  books.push(book);
+  res.status(201).location(`/api/books/${book.id}`).json(book);
+});
+
+app.patch('/api/books/:id', requireApiKey, requireJson, loadBook, (req, res) => {
+  const { title, author, year } = req.body ?? {};
+  // Only apply fields that were sent and look right (an allow-list, as before).
+  if (typeof title === 'string' && title.trim()) req.book.title = title.trim();
+  if (typeof author === 'string' && author.trim()) req.book.author = author.trim();
+  if (Number.isInteger(year)) req.book.year = year;
+  // req.book is the SAME object that's inside the books array (objects are
+  // shared by reference), so changing it changes the stored book.
+  res.json(req.book);
+});
+
+app.delete('/api/books/:id', requireApiKey, loadBook, (req, res) => {
+  books.splice(req.bookIndex, 1);
+  res.status(204).end();
+});
+
+// ============================================================
+// CATCH-ALL 404 — registered LAST
+// If a request got this far, nothing above responded: no static file,
+// no route. Reply with JSON instead of Express's default HTML page.
+// A middleware with no path matches every request that reaches it.
+// ============================================================
+app.use((req, res) => {
+  res.status(404).json({ error: `Cannot ${req.method} ${req.originalUrl}` });
+});
+
+app.listen(PORT, (error) => {
+  if (error) throw error;
+  console.log(`Bookshelf API on http://localhost:${PORT}`);
+});
+</script>
+
+<p>Now the page that <code>express.static</code> will serve. It's a tiny website that uses your API, exactly as a real frontend would:</p>
+
+<script type="text/plain" class="code" data-lang="html" data-file="public/index.html">
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Bookshelf</title>
+</head>
+<body>
+  <h1>Bookshelf</h1>
+  <ul id="list"><li>Loading…</li></ul>
+
+  <script>
+    // This code runs in the BROWSER, not in Node. To your API it's just
+    // another client, like curl. Because the page came from the same server,
+    // a relative URL like /api/books works.
+    fetch('/api/books')
+      .then((res) => res.json())             // read the body as JSON
+      .then(({ data }) => {                  // our list envelope: { count, data }
+        const items = data.map((book) => {
+          const li = document.createElement('li');
+          // textContent, never innerHTML, for data from an API: a book titled
+          // "<img onerror=...>" would otherwise run as code in the page.
+          li.textContent = `${book.title} by ${book.author}`;
+          return li;
+        });
+        document.getElementById('list').replaceChildren(...items);
+      });
+  <\/script>
+</body>
+</html>
+</script>
+
+<h2 data-short="Run it">Run it and watch the pipeline</h2>
+<ol class="steps">
+  <li><p>Start the server with <code>npm run dev</code> and open <a href="http://localhost:3000">http://localhost:3000</a>. The page lists the books. Your server terminal shows one log line for the page and one for <code>/api/books</code>, because the browser made two requests.</p></li>
+  <li><p>Try the guards:</p>
+<div class="tabs">
+<script type="text/plain" class="code" data-lang="ps" data-tab="PowerShell">
+$body = @{ title = 'Kindred'; author = 'Octavia E. Butler'; year = 1979 } | ConvertTo-Json
+
+# No key: expect 401
+Invoke-RestMethod http://localhost:3000/api/books -Method Post -ContentType 'application/json' -Body $body -SkipHttpErrorCheck
+
+# With the key: expect 201
+Invoke-RestMethod http://localhost:3000/api/books -Method Post -ContentType 'application/json' -Body $body -Headers @{ 'X-API-Key' = 'dev-secret-key' }
+
+# With the key but not JSON: expect 415
+Invoke-RestMethod http://localhost:3000/api/books -Method Post -ContentType 'text/plain' -Body 'hello' -Headers @{ 'X-API-Key' = 'dev-secret-key' } -SkipHttpErrorCheck
+
+# The request id header, and the JSON 404
+curl.exe -i http://localhost:3000/api/books/1
+curl.exe -i http://localhost:3000/api/nothing-here
+</script>
+<script type="text/plain" class="code" data-lang="sh" data-tab="curl">
+# No key: expect 401
+curl -i -X POST http://localhost:3000/api/books \
+  -H "Content-Type: application/json" -d '{"title":"Kindred","author":"Octavia E. Butler","year":1979}'
+
+# With the key: expect 201
+curl -i -X POST http://localhost:3000/api/books \
+  -H "X-API-Key: dev-secret-key" \
+  -H "Content-Type: application/json" -d '{"title":"Kindred","author":"Octavia E. Butler","year":1979}'
+
+# With the key but not JSON: expect 415
+curl -i -X POST http://localhost:3000/api/books \
+  -H "X-API-Key: dev-secret-key" -H "Content-Type: text/plain" -d 'hello'
+
+# The request id header, and the JSON 404
+curl -i http://localhost:3000/api/books/1
+curl -i http://localhost:3000/api/nothing-here
+</script>
+</div>
+  </li>
+  <li><p>Look at the server terminal. Every request produced one line, including the rejected ones:</p>
+<script type="text/plain" class="code" data-lang="out" data-title="Server terminal">
+POST /api/books -> 401 (1.2 ms) [9b1c3f0e-5d8a-4a52-9f4e-2a1f6f0f7c11]
+POST /api/books -> 201 (0.9 ms) [0f8e2d55-3c1b-4e0a-8d7a-6c9a2b3e4f50]
+POST /api/books -> 415 (0.4 ms) [c2d4e6f8-1a3b-4c5d-8e7f-9a0b1c2d3e4f]
+GET /api/books/1 -> 200 (0.5 ms) [5e6f7a8b-9c0d-4e1f-a2b3-c4d5e6f7a8b9]
+GET /api/nothing-here -> 404 (0.3 ms) [a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d]
+</script>
+  <p>The logger saw requests that the API key guard rejected. That's because the logger is registered before everything else and uses <code>res.on('finish')</code> to run at the very end.</p></li>
+</ol>
+
+<h2 data-short="Line by line">The important lines, explained</h2>
+<ul class="lines">
+  <li><code>req.id = …; next()</code><span>Middleware can add properties to <code>req</code>. Everything later in the pipeline sees them. This is how <code>req.body</code>, and later <code>req.user</code>, come to exist.</span></li>
+  <li><code>res.on('finish', …)</code><span>"Run this when the response is done." It's the standard trick for anything that needs the final status code or the total time.</span></li>
+  <li><code>return res.status(401)…</code> without <code>next()</code><span>Ending the pipeline on purpose. No later middleware or handler runs. This is how every guard works.</span></li>
+  <li><code>requireApiKey, requireJson, loadBook, handler</code><span>Route-level middleware runs left to right. Cheap checks and security go first; work that needs a valid request goes last.</span></li>
+  <li><code>req.book = books[index]</code><span>The loader does the lookup once, so the handlers can be one or two lines. When you add a database in lesson 7, only the loader changes.</span></li>
+  <li><code>app.use(express.static('public'))</code><span>Looks for a file matching the path in <code>./public</code>. If found, it sends the file. If not, it calls <code>next()</code>.</span></li>
+  <li><code>app.use((req, res) => …404…)</code> last<span>A middleware without a path catches everything that reaches it. Placed last, it only sees requests nothing else answered.</span></li>
+</ul>
+
+<div class="tip"><b>In real projects: morgan</b><p>Your logger works, but most projects use <strong>morgan</strong>, a well-tested logging middleware. Run <code>npm install morgan</code>, add <code>import morgan from 'morgan'</code>, and replace <code>app.use(logger)</code> with <code>app.use(morgan('dev'))</code> for coloured, compact lines. Writing your own first means you know what it does inside.</p></div>
+
+<h2 data-short="Factories">Middleware factories</h2>
+<p>What if one route needs a key that allows reading, and another needs an admin key? You don't want to write <code>requireReadKey</code>, <code>requireAdminKey</code> and so on. Instead, write a function that <em>builds</em> middleware from settings. This pattern is everywhere: <code>express.json({ limit: '10kb' })</code> and <code>express.static('public')</code> are both factories.</p>
+<script type="text/plain" class="code" data-title="A factory: a function that returns middleware">
+// requireHeader('X-Team', 'blue') RETURNS a middleware function.
+// The inner function "remembers" name and expected: that's a closure.
+function requireHeader(name, expected) {
+  return function (req, res, next) {
+    if (req.get(name) !== expected) {
+      return res.status(403).json({ error: `Header ${name} must be "${expected}"` });
+    }
+    next();
+  };
+}
+
+// Each call creates a separate, configured middleware.
+app.get('/api/blue-only', requireHeader('X-Team', 'blue'), (req, res) => res.json({ ok: true }));
+app.get('/api/red-only', requireHeader('X-Team', 'red'), (req, res) => res.json({ ok: true }));
+</script>
+<p>Notice <code>requireHeader('X-Team', 'blue')</code> has parentheses: you <em>call</em> the factory when registering. Plain middleware like <code>loadBook</code> has none, because you pass the function itself.</p>
+
+<h2 data-short="Break it">Break it on purpose</h2>
+<ol class="steps">
+  <li><p><strong>Forget <code>next()</code></strong>: delete the <code>next()</code> line at the end of <code>requestId</code>. Every request now hangs, even for routes that have nothing to do with ids. One missing <code>next()</code> blocks the entire pipeline behind it. Put it back.</p></li>
+  <li><p><strong>Wrong order</strong>: move <code>app.use(express.json())</code> below the routes. Creating a book now fails, because the body hasn't been parsed yet when the handler runs. Move <code>app.use(logger)</code> to the very bottom too: successful requests stop being logged, because the routes answered and never called <code>next()</code>. Restore the order.</p></li>
+  <li><p><strong>Respond and call next</strong>: in <code>requireApiKey</code>, remove the <code>return</code> before <code>res.status(401)</code>. Send a request without a key. The client gets the 401, but execution continues to <code>next()</code>, the handler tries to respond as well, and the terminal shows <code>ERR_HTTP_HEADERS_SENT</code>. That's another reason to always write <code>return res…</code> in guards.</p></li>
+</ol>
+
+<section class="scenario" id="scenario">
+  <span class="badge">Scenario</span>
+  <h2 data-short="Scenario">Hardening the bike-share API</h2>
+  <p class="story">Your city's bike-share program has a public API that shows how many bikes each station has. Last week a badly written app hammered it with thousands of requests per minute, and someone found they could change bike counts without any permission. The operations team asks you to add protection, all of it as middleware.</p>
+  <p>Start from this server:</p>
+<script type="text/plain" class="code" data-file="server.js (starter)">
+import express from 'express';
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+app.use(express.json());
+
+const stations = [
+  { id: 1, name: 'Central Station', bikes: 12, docks: 20 },
+  { id: 2, name: 'Riverside Park', bikes: 3, docks: 15 },
+  { id: 3, name: 'University', bikes: 0, docks: 25 },
+];
+
+app.get('/health', (req, res) => res.json({ status: 'ok' }));
+app.get('/api/stations', (req, res) => res.json({ count: stations.length, data: stations }));
+app.get('/api/stations/:id', (req, res) => { /* TODO: use a loader middleware */ });
+app.patch('/api/stations/:id', (req, res) => { /* TODO: update bikes; operators only */ });
+
+app.listen(PORT, () => console.log(`Bike-share API on http://localhost:${PORT}`));
+</script>
+  <h3>Requirements</h3>
+  <ul class="reqs">
+    <li><strong>Loader:</strong> a <code>loadStation</code> middleware for both <code>:id</code> routes (<code>400</code> / <code>404</code> handled in one place).</li>
+    <li><strong>Role check:</strong> a factory <code>requireRole(...roles)</code>. Until real logins arrive in lesson 8, the role comes from an <code>X-Role</code> header. No header: <code>401</code>. A role not in the list: <code>403</code>. <code>PATCH</code> requires <code>operator</code>.</li>
+    <li><strong>Update rule:</strong> <code>PATCH /api/stations/:id</code> accepts <code>{ "bikes": n }</code>, a whole number from 0 up to the station's <code>docks</code>. Anything else: <code>400</code>.</li>
+    <li><strong>Rate limit:</strong> a factory <code>rateLimit({ limit, windowMs })</code>. Each client IP (<code>req.ip</code>) may make <code>limit</code> requests per window. Over the limit: <code>429 Too Many Requests</code> with a <code>Retry-After</code> header in whole seconds. Apply 30 requests per minute to everything under <code>/api</code>, but never to <code>/health</code>.</li>
+    <li><strong>Metrics:</strong> a middleware that counts responses by route pattern and status, such as <code>"PATCH /api/stations/:id 403": 2</code>. Expose them at <code>GET /api/admin/metrics</code> for operators only.</li>
+  </ul>
+  <details><summary>Hint 1: the shape of the rate limiter</summary><div class="body"><p>Keep a <code>Map</code> from IP to <code>{ count, resetAt }</code>. On each request: if there's no entry or <code>Date.now() &gt; resetAt</code>, start a new window with count 1. Otherwise increment. If the count is over the limit, compute seconds left: <code>Math.ceil((resetAt - Date.now()) / 1000)</code>.</p></div></details>
+  <details><summary>Hint 2: getting the route pattern for metrics</summary><div class="body"><p>Inside <code>res.on('finish')</code>, <code>req.route</code> is set if a route matched, and <code>req.route.path</code> is the pattern, like <code>/api/stations/:id</code>. Use <code>req.baseUrl + req.route.path</code>, and fall back to <code>"unmatched"</code> when <code>req.route</code> is undefined.</p></div></details>
+  <details><summary>Hint 3: keeping /health out of the limit</summary><div class="body"><p>Mount the limiter with a path: <code>app.use('/api', rateLimit({...}))</code>. <code>/health</code> doesn't start with <code>/api</code>, so it's never counted.</p></div></details>
+  <details class="solution"><summary>Show a reference solution</summary><div class="body">
+<script type="text/plain" class="code" data-file="server.js">
+import express from 'express';
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+const stations = [
+  { id: 1, name: 'Central Station', bikes: 12, docks: 20 },
+  { id: 2, name: 'Riverside Park', bikes: 3, docks: 15 },
+  { id: 3, name: 'University', bikes: 0, docks: 25 },
+];
+
+// ---------- metrics ----------
+const metrics = {}; // { "GET /api/stations 200": 5, ... }
+
+function collectMetrics(req, res, next) {
+  res.on('finish', () => {
+    // req.route only exists if a route matched; baseUrl is non-empty under routers.
+    const pattern = req.route ? req.baseUrl + req.route.path : 'unmatched';
+    const key = `${req.method} ${pattern} ${res.statusCode}`;
+    metrics[key] = (metrics[key] || 0) + 1;
+  });
+  next();
+}
+
+// ---------- rate limiting (a factory) ----------
+function rateLimit({ limit, windowMs }) {
+  // This Map is created once per call of rateLimit(), so two limiters
+  // with different settings keep separate counts.
+  const hits = new Map(); // ip -> { count, resetAt }
+
+  return function (req, res, next) {
+    const now = Date.now();
+    let entry = hits.get(req.ip);
+
+    if (!entry || now > entry.resetAt) {
+      entry = { count: 0, resetAt: now + windowMs };  // start a fresh window
+      hits.set(req.ip, entry);
+    }
+
+    entry.count += 1;
+
+    if (entry.count > limit) {
+      const seconds = Math.ceil((entry.resetAt - now) / 1000);
+      res.set('Retry-After', String(seconds));
+      return res.status(429).json({ error: `Too many requests. Try again in ${seconds} s.` });
+    }
+    next();
+  };
+  // Note: memory grows with the number of distinct IPs, and counts aren't
+  // shared between several server processes. Lesson 9 uses a library instead.
+}
+
+// ---------- roles (a factory) ----------
+function requireRole(...roles) {
+  return (req, res, next) => {
+    const role = req.get('X-Role');
+    if (!role) return res.status(401).json({ error: 'X-Role header required' });
+    if (!roles.includes(role)) {
+      return res.status(403).json({ error: `Requires role: ${roles.join(' or ')}` });
+    }
+    next();
+  };
+}
+
+// ---------- loader ----------
+function loadStation(req, res, next) {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ error: 'Station id must be a positive whole number' });
+  const station = stations.find((s) => s.id === id);
+  if (!station) return res.status(404).json({ error: `No station with id ${id}` });
+  req.station = station;
+  next();
+}
+
+// ---------- pipeline ----------
+app.use(collectMetrics);                                   // first: counts everything, even 429s
+app.use(express.json());
+app.use('/api', rateLimit({ limit: 30, windowMs: 60_000 })); // 60_000 is 60000; _ is just for readability
+
+app.get('/health', (req, res) => res.json({ status: 'ok' }));
+
+app.get('/api/stations', (req, res) => res.json({ count: stations.length, data: stations }));
+
+app.get('/api/stations/:id', loadStation, (req, res) => res.json(req.station));
+
+app.patch('/api/stations/:id', requireRole('operator'), loadStation, (req, res) => {
+  const bikes = req.body?.bikes;   // ?. guards against a missing body
+  if (!Number.isInteger(bikes) || bikes < 0 || bikes > req.station.docks) {
+    return res.status(400).json({ error: `bikes must be a whole number from 0 to ${req.station.docks}` });
+  }
+  req.station.bikes = bikes;
+  res.json(req.station);
+});
+
+app.get('/api/admin/metrics', requireRole('operator'), (req, res) => res.json(metrics));
+
+app.use((req, res) => res.status(404).json({ error: `Cannot ${req.method} ${req.originalUrl}` }));
+
+app.listen(PORT, (error) => {
+  if (error) throw error;
+  console.log(`Bike-share API on http://localhost:${PORT}`);
+});
+</script>
+  <p><strong>To test the limiter quickly</strong>, set the limit to 3, then run a request four times in a row. In PowerShell: <code>1..4 | ForEach-Object { curl.exe -s -o NUL -w "%{http_code}`n" http://localhost:3000/api/stations }</code>. In bash: <code>for i in 1 2 3 4; do curl -s -o /dev/null -w "%{http_code}\n" localhost:3000/api/stations; done</code>. You should see 200, 200, 200, 429.</p>
+  </div></details>
+</section>
+
+<h2 data-short="Check yourself">Check yourself</h2>
+<details><summary>A middleware neither calls next() nor sends a response. What happens?</summary><div class="body"><p>The request hangs until the client gives up. Nothing after that middleware ever runs.</p></div></details>
+<details><summary>Why is the logger registered before the routes, when it logs the status code, which only exists after the routes?</summary><div class="body"><p>It has to be in the pipeline before the routes to see the request at all, since routes don't call <code>next()</code>. It defers the actual logging with <code>res.on('finish')</code> until the response is complete.</p></div></details>
+<details><summary>What's the difference between app.use('/api', fn) and app.get('/api', fn)?</summary><div class="body"><p><code>app.use('/api', fn)</code> runs for every method and every path that <em>starts with</em> <code>/api</code>. <code>app.get('/api', fn)</code> runs only for GET requests to exactly <code>/api</code>.</p></div></details>
+<details><summary>Why do you write app.use(express.json()) with parentheses but app.use(logger) without?</summary><div class="body"><p><code>express.json</code> is a factory: calling it returns the actual middleware, configured with any options you pass. <code>logger</code> already <em>is</em> a middleware, so you pass the function itself.</p></div></details>
+
+<nav id="lesson-foot" aria-label="Lesson navigation"></nav>
+</article>
+</main>
+</div>
+<script src="assets/app.js"></script>
+</body>
+</html>

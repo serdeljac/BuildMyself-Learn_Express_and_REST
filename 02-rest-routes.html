@@ -1,0 +1,437 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2 · REST thinking, routes, params and queries</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=JetBrains+Mono:wght@400;600&family=Outfit:wght@600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<header id="topbar"></header>
+<div class="shell">
+<nav class="sidebar" id="sidebar" aria-label="Lessons"></nav>
+<main>
+<article class="content">
+
+<header class="lesson-head">
+  <div class="kicker">Lesson 2 · about 45 minutes</div>
+  <h1>REST thinking, routes, params and queries</h1>
+  <p class="lede">REST is a set of conventions for designing URLs and choosing HTTP methods so that any developer can guess how your API works. In this lesson you learn the conventions, then build the read side of a bookshelf API with them.</p>
+  <div class="learn">
+    <h4>You will learn</h4>
+    <ul><li>What a "resource" is and how to name its URLs</li><li>Which HTTP method means what</li><li>The status codes you'll actually use</li></ul>
+    <ul><li>Route parameters: <code>/books/:id</code> and <code>req.params</code></li><li>Query strings: <code>?genre=fantasy</code> and <code>req.query</code></li><li>Why route order matters</li></ul>
+  </div>
+</header>
+<ul class="toc" id="toc"></ul>
+
+<h2 data-short="REST">REST in plain words</h2>
+<p>REST stands for <em>Representational State Transfer</em>. The name is academic, but the practical idea is simple:</p>
+<ol>
+  <li><strong>Everything is a resource.</strong> A resource is a <em>noun</em> your API manages: books, users, orders, comments.</li>
+  <li><strong>Each resource has a URL.</strong> <code>/books</code> is the collection of all books. <code>/books/7</code> is one specific book.</li>
+  <li><strong>The HTTP method is the verb.</strong> You don't put actions in the URL. <code>GET /books/7</code> reads book 7; <code>DELETE /books/7</code> deletes it. Same URL, different verb.</li>
+  <li><strong>You exchange representations.</strong> The server doesn't send "the book". It sends a <em>representation</em> of it, almost always JSON.</li>
+  <li><strong>Every request stands alone (stateless).</strong> The server doesn't remember earlier requests. If the client is logged in, it proves it on <em>every</em> request, for example with a token (lesson 8).</li>
+</ol>
+
+<h3>The standard URL pattern for one resource</h3>
+<p>Learn this table by heart. You will build it for books, then for every resource you ever design.</p>
+<div class="scroll"><table class="tbl">
+  <tr><th>Method + URL</th><th>Meaning</th><th>Success status</th></tr>
+  <tr><td><code>GET /books</code></td><td>List books (optionally filtered with a query string)</td><td><code>200 OK</code></td></tr>
+  <tr><td><code>GET /books/7</code></td><td>Read book 7</td><td><code>200 OK</code></td></tr>
+  <tr><td><code>POST /books</code></td><td>Create a new book; the server assigns its id</td><td><code>201 Created</code></td></tr>
+  <tr><td><code>PUT /books/7</code></td><td>Replace book 7 entirely</td><td><code>200 OK</code></td></tr>
+  <tr><td><code>PATCH /books/7</code></td><td>Change some fields of book 7</td><td><code>200 OK</code></td></tr>
+  <tr><td><code>DELETE /books/7</code></td><td>Delete book 7</td><td><code>204 No Content</code></td></tr>
+  <tr><td><code>GET /authors/3/books</code></td><td>Books that belong to author 3 (a nested resource)</td><td><code>200 OK</code></td></tr>
+</table></div>
+
+<h3>Good URLs and bad URLs</h3>
+<div class="scroll"><table class="tbl">
+  <tr><th>Avoid</th><th>Prefer</th><th>Why</th></tr>
+  <tr><td><code>GET /getBooks</code></td><td><code>GET /books</code></td><td>The method already says "get"</td></tr>
+  <tr><td><code>POST /books/delete/7</code></td><td><code>DELETE /books/7</code></td><td>Use the method that matches the action</td></tr>
+  <tr><td><code>GET /book/7</code></td><td><code>GET /books/7</code></td><td>Plural nouns keep collection and item URLs consistent</td></tr>
+  <tr><td><code>GET /books/fantasy</code></td><td><code>GET /books?genre=fantasy</code></td><td>Filters are optional, so they belong in the query string</td></tr>
+  <tr><td><code>GET /BookReviews</code></td><td><code>GET /book-reviews</code></td><td>URLs are lowercase, words joined with hyphens</td></tr>
+</table></div>
+
+<h3>Status codes you'll actually use</h3>
+<p>The first digit tells the client <em>whose</em> problem it is. <strong>2xx</strong>: it worked. <strong>4xx</strong>: the client did something wrong, so retrying the same request won't help. <strong>5xx</strong>: the server broke, so it might work later.</p>
+<div class="scroll"><table class="tbl">
+  <tr><th>Code</th><th>Name</th><th>Use it when</th></tr>
+  <tr><td><code>200</code></td><td>OK</td><td>A read or update succeeded and you're returning data</td></tr>
+  <tr><td><code>201</code></td><td>Created</td><td>A POST created something new</td></tr>
+  <tr><td><code>204</code></td><td>No Content</td><td>It worked and there's nothing to send back (typical for DELETE)</td></tr>
+  <tr><td><code>400</code></td><td>Bad Request</td><td>The input is malformed: <code>/books/abc</code> when an id must be a number</td></tr>
+  <tr><td><code>401</code></td><td>Unauthorized</td><td>"Who are you?" No valid login was provided</td></tr>
+  <tr><td><code>403</code></td><td>Forbidden</td><td>"I know who you are, and you're not allowed"</td></tr>
+  <tr><td><code>404</code></td><td>Not Found</td><td>The resource doesn't exist</td></tr>
+  <tr><td><code>409</code></td><td>Conflict</td><td>The request clashes with current state, like a duplicate email</td></tr>
+  <tr><td><code>422</code></td><td>Unprocessable Content</td><td>Well-formed input that breaks a rule, like a rating of 11 out of 5. Many APIs use 400 for this too.</td></tr>
+  <tr><td><code>500</code></td><td>Internal Server Error</td><td>Your code crashed. Clients should never cause this on purpose.</td></tr>
+</table></div>
+
+<h2 data-short="Params & queries">Two ways a URL carries data</h2>
+<p>Look at this URL: <code>/api/books/7?format=short</code></p>
+<ul class="lines">
+  <li><code>/api/books/7</code><span><strong>Route parameter.</strong> The <code>7</code> is part of the path. You declare it in the route as <code>/api/books/:id</code>, and Express puts it in <code>req.params.id</code>. Use params to <em>identify</em> a resource: they're required, because without the 7 it's a different URL.</span></li>
+  <li><code>?format=short</code><span><strong>Query string.</strong> Everything after <code>?</code>, as <code>key=value</code> pairs joined by <code>&amp;</code>. Express parses it into <code>req.query</code>. Use queries for <em>optional</em> things: filters, search terms, sorting, page numbers.</span></li>
+</ul>
+<div class="warn"><b>Both arrive as strings</b><p><code>req.params.id</code> is the string <code>"7"</code>, not the number <code>7</code>. Comparing <code>"7" === 7</code> is <code>false</code>, which is the number-one reason a beginner's "find by id" returns nothing. Always convert with <code>Number()</code> and check the result.</p></div>
+
+<h2 data-short="The code">Build the read-only bookshelf</h2>
+<p>Make a new folder <code>lesson-02</code> and set it up the same way as lesson 1 (<code>npm init -y</code>, <code>npm install express</code>, then <code>"type": "module"</code> and the <code>dev</code> script in <code>package.json</code>). Then create this <code>server.js</code>:</p>
+
+<script type="text/plain" class="code" data-file="server.js">
+import express from 'express';
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+// ------------------------------------------------------------
+// DATA
+// For now our "database" is an array in memory. It resets every
+// time the server restarts. Lesson 7 replaces it with a real database.
+// ------------------------------------------------------------
+const books = [
+  { id: 1, title: 'The Hobbit', author: 'J.R.R. Tolkien', year: 1937, genre: 'fantasy' },
+  { id: 2, title: 'Dune', author: 'Frank Herbert', year: 1965, genre: 'sci-fi' },
+  { id: 3, title: 'Pride and Prejudice', author: 'Jane Austen', year: 1813, genre: 'classic' },
+  { id: 4, title: 'Neuromancer', author: 'William Gibson', year: 1984, genre: 'sci-fi' },
+  { id: 5, title: 'A Wizard of Earthsea', author: 'Ursula K. Le Guin', year: 1968, genre: 'fantasy' },
+  { id: 6, title: 'The Left Hand of Darkness', author: 'Ursula K. Le Guin', year: 1969, genre: 'sci-fi' },
+  { id: 7, title: 'Frankenstein', author: 'Mary Shelley', year: 1818, genre: 'classic' },
+];
+
+// ------------------------------------------------------------
+// GET /api/books — list books, with optional filters
+// Examples:
+//   /api/books
+//   /api/books?genre=sci-fi
+//   /api/books?author=le guin&minYear=1969
+//   /api/books?q=dark
+// ------------------------------------------------------------
+app.get('/api/books', (req, res) => {
+  // Destructure the query values we support. Any we don't mention
+  // are simply ignored. Missing ones are `undefined`.
+  const { genre, author, minYear, q } = req.query;
+
+  // Start with every book, then narrow the list down one filter at a time.
+  // .filter() returns a NEW array, so the original `books` never changes.
+  let results = books;
+
+  if (genre) {
+    // String(...) protects us if a client sends ?genre=a&genre=b:
+    // a repeated key arrives as an ARRAY, and arrays have no .toLowerCase().
+    const wanted = String(genre).toLowerCase();
+    results = results.filter((book) => book.genre === wanted);
+  }
+
+  if (author) {
+    // "Contains" search, case-insensitive: ?author=guin matches "Ursula K. Le Guin".
+    const needle = String(author).toLowerCase();
+    results = results.filter((book) => book.author.toLowerCase().includes(needle));
+  }
+
+  if (minYear !== undefined) {
+    // Query values are STRINGS. Convert, then check the conversion worked.
+    const year = Number(minYear);   // Number('1960') -> 1960, Number('abc') -> NaN
+    if (!Number.isInteger(year)) {
+      // Bad input is the client's fault -> 400. `return` stops the handler here,
+      // so we never reach the res.json() at the bottom (no double response!).
+      return res.status(400).json({ error: 'minYear must be a whole number, like 1960' });
+    }
+    results = results.filter((book) => book.year >= year);
+  }
+
+  if (q) {
+    // A general search across the title.
+    const needle = String(q).toLowerCase();
+    results = results.filter((book) => book.title.toLowerCase().includes(needle));
+  }
+
+  // Lists are wrapped in an object instead of sent as a bare array.
+  // This "envelope" leaves room to add more fields later (like page
+  // numbers in lesson 9) without breaking clients that read `data`.
+  res.json({ count: results.length, data: results });
+});
+
+// ------------------------------------------------------------
+// GET /api/books/stats — a summary of the collection
+// IMPORTANT: this route is declared BEFORE /api/books/:id.
+// Express checks routes top to bottom. If /:id came first, a request for
+// /api/books/stats would match it with id = "stats" and fail.
+// ------------------------------------------------------------
+app.get('/api/books/stats', (req, res) => {
+  // Count books per genre: { fantasy: 2, 'sci-fi': 3, classic: 2 }
+  const byGenre = {};
+  for (const book of books) {
+    byGenre[book.genre] = (byGenre[book.genre] || 0) + 1;
+  }
+
+  const years = books.map((book) => book.year);
+  res.json({
+    total: books.length,
+    byGenre,
+    oldest: Math.min(...years),
+    newest: Math.max(...years),
+  });
+});
+
+// ------------------------------------------------------------
+// GET /api/books/:id — one book
+// The colon makes `id` a ROUTE PARAMETER: it matches any single path
+// segment and Express stores it in req.params.id.
+// /api/books/3  -> req.params = { id: '3' }   (a string!)
+// ------------------------------------------------------------
+app.get('/api/books/:id', (req, res) => {
+  const id = Number(req.params.id);
+
+  // /api/books/abc -> NaN; /api/books/2.5 -> not an integer. Both are bad input.
+  if (!Number.isInteger(id)) {
+    return res.status(400).json({ error: 'Book id must be a whole number' });
+  }
+
+  // .find() returns the first match, or undefined if there is none.
+  const book = books.find((b) => b.id === id);
+
+  if (!book) {
+    // A valid-looking id that doesn't exist -> 404 Not Found.
+    return res.status(404).json({ error: `No book with id ${id}` });
+  }
+
+  res.json(book);
+});
+
+// ------------------------------------------------------------
+// GET /api/authors/:name/books — a nested resource
+// "Books that belong to this author." The param can contain spaces;
+// clients send them encoded as %20 and Express decodes them for you.
+// ------------------------------------------------------------
+app.get('/api/authors/:name/books', (req, res) => {
+  const name = req.params.name.toLowerCase();
+  const results = books.filter((b) => b.author.toLowerCase() === name);
+  res.json({ count: results.length, data: results });
+});
+
+app.listen(PORT, (error) => {
+  if (error) throw error;
+  console.log(`Bookshelf API on http://localhost:${PORT}`);
+});
+</script>
+
+<h2 data-short="Run it">Run it and query it</h2>
+<p>Start it with <code>npm run dev</code>, then try each request below from a second terminal. Before you press Enter, predict what you'll get back.</p>
+<div class="tabs">
+<script type="text/plain" class="code" data-lang="ps" data-tab="PowerShell">
+# All books. Invoke-RestMethod shows objects; pipe to ConvertTo-Json to see the real JSON.
+Invoke-RestMethod http://localhost:3000/api/books | ConvertTo-Json -Depth 5
+
+# Filters. Quote URLs that contain ? and & so PowerShell leaves them alone.
+Invoke-RestMethod "http://localhost:3000/api/books?genre=sci-fi" | ConvertTo-Json -Depth 5
+Invoke-RestMethod "http://localhost:3000/api/books?author=guin&minYear=1969" | ConvertTo-Json -Depth 5
+
+# One book, then the stats route
+Invoke-RestMethod http://localhost:3000/api/books/2
+Invoke-RestMethod http://localhost:3000/api/books/stats | ConvertTo-Json
+
+# Nested resource. %20 is how a space is written in a URL.
+Invoke-RestMethod "http://localhost:3000/api/authors/ursula%20k.%20le%20guin/books" | ConvertTo-Json -Depth 5
+
+# Error cases. curl.exe -i shows the status line without PowerShell turning it into an exception.
+curl.exe -i http://localhost:3000/api/books/99
+curl.exe -i http://localhost:3000/api/books/abc
+curl.exe -i "http://localhost:3000/api/books?minYear=soon"
+</script>
+<script type="text/plain" class="code" data-lang="sh" data-tab="curl">
+# All books
+curl http://localhost:3000/api/books
+
+# Filters. Quote URLs that contain ? and & so your shell leaves them alone.
+curl "http://localhost:3000/api/books?genre=sci-fi"
+curl "http://localhost:3000/api/books?author=guin&minYear=1969"
+
+# One book, then the stats route
+curl http://localhost:3000/api/books/2
+curl http://localhost:3000/api/books/stats
+
+# Nested resource. %20 is how a space is written in a URL.
+curl "http://localhost:3000/api/authors/ursula%20k.%20le%20guin/books"
+
+# Error cases: -i shows the status line
+curl -i http://localhost:3000/api/books/99
+curl -i http://localhost:3000/api/books/abc
+curl -i "http://localhost:3000/api/books?minYear=soon"
+</script>
+</div>
+<p>The <code>author=guin&amp;minYear=1969</code> request should return exactly one book:</p>
+<script type="text/plain" class="code" data-lang="json" data-title="Response · 200 OK">
+{
+  "count": 1,
+  "data": [
+    { "id": 6, "title": "The Left Hand of Darkness", "author": "Ursula K. Le Guin", "year": 1969, "genre": "sci-fi" }
+  ]
+}
+</script>
+<p>And the three error cases should give <code>404</code>, <code>400</code> and <code>400</code>, each with a JSON <code>error</code> message that tells the client what to fix.</p>
+
+<h2 data-short="Line by line">The important lines, explained</h2>
+<ul class="lines">
+  <li><code>const { genre, … } = req.query</code><span>Destructuring pulls out only the filters we support. A client sending <code>?color=red</code> doesn't break anything; it's ignored.</span></li>
+  <li><code>let results = books</code><span>We narrow the list step by step. Each <code>if</code> applies only when that filter was sent, so filters combine naturally: genre AND author AND year.</span></li>
+  <li><code>String(genre)</code><span>Defensive conversion. With <code>?genre=a&amp;genre=b</code> Express gives you <code>['a', 'b']</code>. <code>String(['a','b'])</code> becomes <code>"a,b"</code>, which matches nothing, instead of crashing with a 500. Lesson 6 replaces this with proper validation.</span></li>
+  <li><code>return res.status(400).json(…)</code><span>The <code>return</code> matters as much as the response. Without it, the code would keep running and try to respond again at the bottom.</span></li>
+  <li><code>app.get('/api/books/stats')</code> before <code>/:id</code><span>Specific routes go before general ones. <code>:id</code> matches <em>any</em> segment, so it would swallow "stats".</span></li>
+  <li><code>Number.isInteger(id)</code><span>Catches <code>NaN</code> (from "abc"), decimals (2.5) and <code>Infinity</code>. A plain <code>isNaN</code> check would let 2.5 through.</span></li>
+  <li><code>res.json({ count, data })</code><span>A consistent shape for every list endpoint. Clients write one piece of code to read <code>data</code>, everywhere.</span></li>
+</ul>
+
+<h2 data-short="Break it">Break it on purpose</h2>
+<ol class="steps">
+  <li><p>Cut the whole <code>/api/books/stats</code> route and paste it <em>below</em> the <code>/api/books/:id</code> route. Save, then request <code>/api/books/stats</code>. You get <code>400 "Book id must be a whole number"</code>, because the <code>:id</code> route caught it first with <code>id = "stats"</code>. Move it back.</p></li>
+  <li><p>In the <code>/:id</code> route, change <code>const id = Number(req.params.id)</code> to <code>const id = req.params.id</code> and comment out the <code>isInteger</code> check. Request <code>/api/books/2</code>: you get a 404 even though book 2 exists, because <code>2 === "2"</code> is false. Undo the change.</p></li>
+  <li><p>Request <code>/api/books/2/</code> with a trailing slash. It still works: Express ignores one trailing slash by default.</p></li>
+</ol>
+
+<div class="note"><b>Express 5 path syntax, briefly</b><p><code>:name</code> matches one path segment. Optional parts go in braces: <code>/api/books{/:format}</code> matches both <code>/api/books</code> and <code>/api/books/short</code>. A catch-all needs a named wildcard: <code>/files/*filepath</code>. Express 4 allowed regular expressions inside path strings; Express 5 doesn't, which makes paths more predictable and safer.</p></div>
+
+<section class="scenario" id="scenario">
+  <span class="badge">Scenario</span>
+  <h2 data-short="Scenario">The film club catalog</h2>
+  <p class="story">A neighbourhood film club is building a website where members can browse films for movie night. They've given you the data and a list of what the site needs to ask for. Build a read-only API for it.</p>
+  <p>Start with this data in your <code>server.js</code>:</p>
+<script type="text/plain" class="code" data-file="movies data (paste into server.js)">
+const movies = [
+  { id: 1, title: 'Spirited Away', year: 2001, genre: 'animation', rating: 8.6, cast: ['Rumi Hiiragi', 'Miyu Irino'] },
+  { id: 2, title: 'Parasite', year: 2019, genre: 'thriller', rating: 8.5, cast: ['Song Kang-ho', 'Choi Woo-shik', 'Park So-dam'] },
+  { id: 3, title: 'Arrival', year: 2016, genre: 'sci-fi', rating: 7.9, cast: ['Amy Adams', 'Jeremy Renner'] },
+  { id: 4, title: 'The Grand Budapest Hotel', year: 2014, genre: 'comedy', rating: 8.1, cast: ['Ralph Fiennes', 'Tony Revolori'] },
+  { id: 5, title: 'Coco', year: 2017, genre: 'animation', rating: 8.4, cast: ['Anthony Gonzalez', 'Gael García Bernal'] },
+  { id: 6, title: 'Blade Runner 2049', year: 2017, genre: 'sci-fi', rating: 8.0, cast: ['Ryan Gosling', 'Harrison Ford'] },
+];
+</script>
+  <h3>Requirements</h3>
+  <ul class="reqs">
+    <li><code>GET /api/movies</code> lists films as <code>{ count, data }</code>. The list items should <strong>not</strong> include <code>cast</code>, to keep the list light.</li>
+    <li>It supports <code>?genre=</code>, <code>?year=</code> (exact year), <code>?minRating=</code> (decimals allowed, like 8.2) and <code>?q=</code> (case-insensitive title search). Any of them can be combined.</li>
+    <li>A non-numeric <code>year</code> or <code>minRating</code> returns <code>400</code> with a helpful message.</li>
+    <li><code>GET /api/movies/top?limit=3</code> returns the highest-rated films, best first. <code>limit</code> defaults to 3 and must be between 1 and 10.</li>
+    <li><code>GET /api/movies/:id</code> returns one film including its cast; <code>400</code> for a non-integer id, <code>404</code> for a missing one.</li>
+    <li><code>GET /api/movies/:id/cast</code> returns just <code>{ movieId, cast }</code>.</li>
+  </ul>
+  <details><summary>Hint 1: leaving out the cast</summary><div class="body"><p>Use destructuring with a "rest" object: <code>const { cast, ...summary } = movie</code> gives you every field except <code>cast</code> in <code>summary</code>. Apply it to each movie with <code>.map()</code>.</p></div></details>
+  <details><summary>Hint 2: sorting without changing the original</summary><div class="body"><p><code>.sort()</code> changes the array it's called on. Copy first: <code>[...movies].sort((a, b) =&gt; b.rating - a.rating)</code>, then <code>.slice(0, limit)</code>.</p></div></details>
+  <details><summary>Hint 3: which route goes first?</summary><div class="body"><p><code>/api/movies/top</code> must be declared before <code>/api/movies/:id</code>. <code>/api/movies/:id/cast</code> has an extra segment, so it never clashes with <code>/:id</code>.</p></div></details>
+  <details class="solution"><summary>Show a reference solution</summary><div class="body">
+<script type="text/plain" class="code" data-file="server.js">
+import express from 'express';
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+const movies = [ /* ...the data from above... */ ];
+
+// Small helpers keep the route handlers short and readable.
+// Remove the cast from a movie object for list responses.
+const toSummary = ({ cast, ...summary }) => summary;
+
+// Parse an id param; returns a number, or null if it's not a valid integer.
+const parseId = (value) => {
+  const id = Number(value);
+  return Number.isInteger(id) ? id : null;
+};
+
+app.get('/api/movies', (req, res) => {
+  const { genre, year, minRating, q } = req.query;
+  let results = movies;
+
+  if (genre) {
+    const wanted = String(genre).toLowerCase();
+    results = results.filter((m) => m.genre === wanted);
+  }
+
+  if (year !== undefined) {
+    const y = Number(year);
+    if (!Number.isInteger(y)) return res.status(400).json({ error: 'year must be a whole number, like 2017' });
+    results = results.filter((m) => m.year === y);
+  }
+
+  if (minRating !== undefined) {
+    const min = Number(minRating);
+    // Number.isFinite rejects NaN and Infinity but allows decimals like 8.2
+    if (!Number.isFinite(min)) return res.status(400).json({ error: 'minRating must be a number, like 8.2' });
+    results = results.filter((m) => m.rating >= min);
+  }
+
+  if (q) {
+    const needle = String(q).toLowerCase();
+    results = results.filter((m) => m.title.toLowerCase().includes(needle));
+  }
+
+  res.json({ count: results.length, data: results.map(toSummary) });
+});
+
+// Declared before /:id so "top" isn't treated as an id.
+app.get('/api/movies/top', (req, res) => {
+  // `?? 3` uses 3 only when limit is missing (undefined), not when it's "0".
+  const limit = Number(req.query.limit ?? 3);
+  if (!Number.isInteger(limit) || limit < 1 || limit > 10) {
+    return res.status(400).json({ error: 'limit must be a whole number from 1 to 10' });
+  }
+
+  const top = [...movies]                       // copy, so the original order is untouched
+    .sort((a, b) => b.rating - a.rating)        // highest rating first
+    .slice(0, limit)                            // keep the first `limit` items
+    .map(toSummary);
+
+  res.json({ count: top.length, data: top });
+});
+
+app.get('/api/movies/:id', (req, res) => {
+  const id = parseId(req.params.id);
+  if (id === null) return res.status(400).json({ error: 'Movie id must be a whole number' });
+
+  const movie = movies.find((m) => m.id === id);
+  if (!movie) return res.status(404).json({ error: `No movie with id ${id}` });
+
+  res.json(movie); // the full object, cast included
+});
+
+app.get('/api/movies/:id/cast', (req, res) => {
+  const id = parseId(req.params.id);
+  if (id === null) return res.status(400).json({ error: 'Movie id must be a whole number' });
+
+  const movie = movies.find((m) => m.id === id);
+  if (!movie) return res.status(404).json({ error: `No movie with id ${id}` });
+
+  res.json({ movieId: movie.id, cast: movie.cast });
+});
+
+app.listen(PORT, (error) => {
+  if (error) throw error;
+  console.log(`Film club API on http://localhost:${PORT}`);
+});
+</script>
+  <p>Notice the repeated "parse id, find, 404" steps in the last two routes. Lesson 4 shows how middleware removes that repetition.</p>
+  </div></details>
+</section>
+
+<h2 data-short="Check yourself">Check yourself</h2>
+<details><summary>Should "search by genre" be /books/genre/fantasy or /books?genre=fantasy?</summary><div class="body"><p><code>/books?genre=fantasy</code>. It's an optional filter on the books collection, not a different resource. Query strings are for filtering, searching, sorting and paging.</p></div></details>
+<details><summary>A client calls DELETE /books/7 and it works. Which status do you return?</summary><div class="body"><p><code>204 No Content</code> with an empty body is the usual choice. <code>200</code> with the deleted item is also acceptable if clients need it.</p></div></details>
+<details><summary>What's the difference between 401 and 403?</summary><div class="body"><p>401 means "I don't know who you are": the login is missing or invalid. 403 means "I know who you are, and you aren't allowed to do this".</p></div></details>
+<details><summary>Why did /api/books/stats break when it was placed after /api/books/:id?</summary><div class="body"><p>Express tries routes in the order they were declared. <code>:id</code> matches any segment, including "stats", so the <code>:id</code> handler ran first and rejected "stats" as an invalid number.</p></div></details>
+
+<nav id="lesson-foot" aria-label="Lesson navigation"></nav>
+</article>
+</main>
+</div>
+<script src="assets/app.js"></script>
+</body>
+</html>

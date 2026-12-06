@@ -1,0 +1,638 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>6 · Validation and error handling</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=JetBrains+Mono:wght@400;600&family=Outfit:wght@600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<header id="topbar"></header>
+<div class="shell">
+<nav class="sidebar" id="sidebar" aria-label="Lessons"></nav>
+<main>
+<article class="content">
+
+<header class="lesson-head">
+  <div class="kicker">Lesson 6 · about 55 minutes</div>
+  <h1>Validation and error handling</h1>
+  <p class="lede">Your controllers are full of <code>if</code> checks and every error looks a little different. In this lesson you replace the checks with declarative schemas, and every error, whether expected or a crash, flows to one place that formats it consistently.</p>
+  <div class="learn">
+    <h4>You will learn</h4>
+    <ul><li>Describing valid input with Zod schemas</li><li>A reusable <code>validate()</code> middleware</li><li>A custom <code>HttpError</code> class you can <code>throw</code></li></ul>
+    <ul><li>Error-handling middleware, with four arguments</li><li>How Express 5 catches errors in <code>async</code> code</li><li>Never leaking stack traces to clients</li></ul>
+  </div>
+</header>
+<ul class="toc" id="toc"></ul>
+
+<h2 data-short="The problem">Two problems with what we have</h2>
+<p><strong>Validation is scattered.</strong> Each controller has its own <code>typeof</code> checks. They're long, easy to get subtly wrong, and they mix "is this input valid?" with "what should happen?".</p>
+<p><strong>Errors are inconsistent.</strong> Some responses are <code>{ "error": "..." }</code>, some have <code>details</code>, Express's own errors are HTML pages, and a crash shows a stack trace in development. A client developer can't write one piece of code that handles all of them.</p>
+<p>The fix comes in two parts:</p>
+<ol>
+  <li><strong>Schemas</strong> describe what valid input looks like. One middleware checks any request against a schema.</li>
+  <li><strong>Throw, don't respond.</strong> Code that hits a problem throws an error. One <em>error-handling middleware</em>, at the end of the pipeline, turns every error into the same JSON shape.</li>
+</ol>
+
+<h2 data-short="Error flow">How errors travel in Express</h2>
+<p>An error-handling middleware is a normal middleware with <strong>four</strong> parameters: <code>(err, req, res, next)</code>. Express recognises it by that count. When anything in the pipeline throws (or calls <code>next(err)</code>), Express <em>skips all normal middleware</em> and jumps straight to the next error handler.</p>
+<script type="text/plain" class="code" data-title="The error path, step by step">
+app.use(express.json());           // normal middleware
+
+app.get('/api/books/:id', (req, res) => {
+  throw new Error('Something broke');   // (1) an error is thrown here...
+});
+
+app.use(notFound);                 // (2) ...this is SKIPPED (normal middleware)...
+
+app.use((err, req, res, next) => { // (3) ...and Express lands HERE, with err set.
+  res.status(500).json({ error: err.message });
+});
+</script>
+<div class="why"><b>Async errors: the Express 5 upgrade</b><p>In Express 4, an error thrown inside an <code>async</code> handler, after an <code>await</code>, was <em>lost</em>. The request hung and Node printed an "unhandled rejection" warning. Everyone wrapped handlers in try/catch or used helper packages. <strong>Express 5 fixes this</strong>: if a handler or middleware returns a rejected promise, Express passes the error to your error handler automatically. You can simply <code>throw</code>, in sync and async code alike. Older tutorials won't show this, so remember it.</p></div>
+
+<h2 data-short="Install">Install Zod</h2>
+<p>Continue in your <code>bookshelf-api</code> project from lesson 5. <a href="https://zod.dev">Zod</a> is the most widely used validation library in the JavaScript world. You describe the shape of valid data once, and Zod checks values against it and explains exactly what's wrong.</p>
+<div class="tabs">
+<script type="text/plain" class="code" data-lang="ps" data-tab="PowerShell">
+npm install zod
+New-Item -ItemType Directory -Force src/utils, src/schemas
+</script>
+<script type="text/plain" class="code" data-lang="sh" data-tab="curl">
+npm install zod
+mkdir -p src/utils src/schemas
+</script>
+</div>
+
+<h2 data-short="HttpError">An error that carries a status code</h2>
+<script type="text/plain" class="code" data-file="src/utils/httpError.js">
+// ------------------------------------------------------------
+// src/utils/httpError.js
+// A normal JavaScript Error, plus an HTTP status code and optional details.
+//
+//   throw new HttpError(404, 'No book with id 7');
+//
+// Any code can throw it. The error handler (below) reads .status and
+// .details to build the response. "extends Error" means it's still a real
+// Error: it has a message and a stack trace, and `instanceof Error` is true.
+// ------------------------------------------------------------
+export class HttpError extends Error {
+  constructor(status, message, details) {
+    super(message);          // let Error set up .message and .stack
+    this.name = 'HttpError'; // shows up in logs instead of plain "Error"
+    this.status = status;    // e.g. 400, 401, 404, 409
+    this.details = details;  // optional: e.g. a list of validation problems
+  }
+}
+</script>
+
+<h2 data-short="Schemas">Describing valid books with Zod</h2>
+<script type="text/plain" class="code" data-file="src/schemas/books.schema.js">
+// ------------------------------------------------------------
+// src/schemas/books.schema.js — what VALID input looks like.
+// Read each schema as a sentence: "title is a string, trimmed,
+// at least 1 and at most 200 characters".
+// ------------------------------------------------------------
+import { z } from 'zod';
+
+export const GENRES = ['fantasy', 'sci-fi', 'classic', 'mystery', 'non-fiction'];
+const thisYear = new Date().getFullYear();
+
+// --- URL params: /api/books/:id ---
+// Params are strings. z.coerce.number() converts "7" -> 7 first, then
+// .int().positive() checks it. "abc" becomes NaN and fails.
+export const bookIdParams = z.object({
+  id: z.coerce.number().int().positive(),
+});
+
+// --- body for POST /api/books ---
+export const createBookBody = z.object({
+  // .trim() TRANSFORMS the value (removes spaces), then .min(1) checks it.
+  // The second argument is a custom error message.
+  title: z.string().trim().min(1, 'title cannot be empty').max(200),
+  author: z.string().trim().min(1, 'author cannot be empty').max(100),
+
+  // In a JSON body numbers are real numbers, so no coerce here:
+  // "1965" (a string) should be rejected, not silently converted.
+  year: z.number().int().min(0).max(thisYear).optional(),
+
+  // z.enum: the value must be exactly one of these strings.
+  genre: z.enum(GENRES).optional(),
+});
+// IMPORTANT: z.object() STRIPS keys it doesn't know. A body with
+// { "id": 1, "isAdmin": true } comes out without them. That's the
+// allow-list from lesson 3, now automatic.
+
+// --- body for PATCH /api/books/:id ---
+// .partial() makes every field optional: "the same rules, but nothing required".
+// .refine() adds a custom rule on the whole object.
+export const updateBookBody = createBookBody
+  .partial()
+  .refine((changes) => Object.keys(changes).length > 0, 'Send at least one field to change');
+
+// --- query string for GET /api/books ---
+export const listBooksQuery = z.object({
+  genre: z.enum(GENRES).optional(),
+  author: z.string().trim().min(1).optional(),
+  minYear: z.coerce.number().int().optional(),   // query values are strings, so coerce
+  q: z.string().trim().min(1).optional(),
+});
+</script>
+
+<div class="tip"><b>Strip or reject unknown keys?</b><p>By default Zod drops unknown keys silently. Add <code>.strict()</code> to the object, as in <code>z.object({ ... }).strict()</code>, and it rejects them with <code>Unrecognized key: "titel"</code> instead. Strict schemas catch client typos early; stripping is more forgiving when clients send extra fields. Both are safe, because unknown keys never reach your data either way.</p></div>
+
+<h2 data-short="validate()">One middleware to validate anything</h2>
+<script type="text/plain" class="code" data-file="src/middleware/validate.js">
+// ------------------------------------------------------------
+// src/middleware/validate.js
+// A middleware FACTORY (lesson 4). Usage in a route:
+//
+//   validate({ params: bookIdParams, body: updateBookBody })
+//
+// It checks each part of the request against its schema. On success,
+// the CLEANED values (trimmed, converted, unknown keys stripped) go into
+// req.validated.params / .query / .body for the controller to use.
+// ------------------------------------------------------------
+import { HttpError } from '../utils/httpError.js';
+
+export function validate(schemas) {
+  return (req, res, next) => {
+    const details = [];
+    req.validated = {};
+
+    for (const part of ['params', 'query', 'body']) {
+      const schema = schemas[part];
+      if (!schema) continue;                      // this route doesn't validate that part
+
+      // safeParse never throws. It returns { success: true, data }
+      // or { success: false, error }.
+      const result = schema.safeParse(req[part]);
+
+      if (result.success) {
+        req.validated[part] = result.data;
+      } else {
+        // Each "issue" says where (path) and what (message).
+        // We reshape them into something friendly for API clients.
+        for (const issue of result.error.issues) {
+          details.push({ in: part, path: issue.path.join('.'), message: issue.message });
+        }
+      }
+    }
+
+    // Report problems from ALL parts at once, so the client can fix
+    // everything in one go instead of one error per attempt.
+    if (details.length > 0) {
+      throw new HttpError(400, 'Validation failed', details);
+    }
+    next();
+  };
+}
+
+// Why req.validated and not just replacing req.query? In Express 5,
+// req.query is a read-only getter: you can't assign to it. Keeping the
+// raw values and the validated values apart is clearer anyway.
+</script>
+
+<h2 data-short="Error handler">The error handler: one place for every error</h2>
+<script type="text/plain" class="code" data-file="src/middleware/errorHandler.js">
+// ------------------------------------------------------------
+// src/middleware/errorHandler.js
+// FOUR parameters: that's how Express knows this is an error handler.
+// Every error from anywhere in the app ends up here, and every error
+// response leaves in the same shape:
+//
+//   { "error": { "status": 404, "message": "...", "requestId": "...", "details": [...] } }
+// ------------------------------------------------------------
+import { HttpError } from '../utils/httpError.js';
+
+// `next` is only used in the rare case below, but it must ALWAYS be in the
+// parameter list: Express counts the parameters to spot error handlers.
+export function errorHandler(err, req, res, next) {
+  // Rare case: the error happened after the response had started streaming.
+  // We can't send a new status now, so let Express close the connection.
+  if (res.headersSent) return next(err);
+
+  // Defaults for anything unexpected: a generic 500.
+  let status = 500;
+  let message = 'Something went wrong on our side. Please try again later.';
+  let details;
+
+  if (err instanceof HttpError) {
+    // An error WE threw on purpose: trust its status and message.
+    status = err.status;
+    message = err.message;
+    details = err.details;
+  } else if (err.type === 'entity.parse.failed') {
+    // Thrown by express.json() when the body isn't valid JSON.
+    status = 400;
+    message = 'The request body is not valid JSON';
+  } else if (err.type === 'entity.too.large') {
+    // Thrown by express.json() when the body exceeds its size limit.
+    status = 413;
+    message = 'The request body is too large';
+  }
+
+  // Log unexpected errors with their full stack, for US. Expected errors
+  // (4xx) are normal traffic and would just be noise in the logs.
+  if (status >= 500) {
+    console.error(`[${req.id}] Unexpected error:`, err);
+  }
+
+  // Build the response. Note what's NOT here: err.stack and the original
+  // message of unexpected errors. They can reveal file paths, library
+  // versions or SQL to an attacker. The client gets the requestId instead,
+  // which you can look up in your logs.
+  const body = { error: { status, message, requestId: req.id } };
+  if (details) body.error.details = details;
+
+  res.status(status).json(body);
+}
+</script>
+
+<p>The 404 fallback now throws into the same pipeline instead of responding itself, so its response has the same shape:</p>
+<script type="text/plain" class="code" data-file="src/middleware/notFound.js">
+import { HttpError } from '../utils/httpError.js';
+
+// Nothing matched: hand a 404 to the error handler, like every other error.
+export function notFound(req, res, next) {
+  next(new HttpError(404, `Cannot ${req.method} ${req.originalUrl}`));
+}
+</script>
+<p>The API key guard throws too:</p>
+<script type="text/plain" class="code" data-file="src/middleware/requireApiKey.js">
+import { config } from '../config.js';
+import { HttpError } from '../utils/httpError.js';
+
+export function requireApiKey(req, res, next) {
+  if (req.get('X-API-Key') !== config.apiKey) {
+    // `throw` inside middleware works exactly like next(new HttpError(...)).
+    throw new HttpError(401, 'A valid X-API-Key header is required');
+  }
+  next();
+}
+</script>
+
+<h2 data-short="Wire it up">Wire it into the routes and app</h2>
+<script type="text/plain" class="code" data-file="src/routes/books.routes.js">
+import { Router } from 'express';
+import * as books from '../controllers/books.controller.js';
+import { requireApiKey } from '../middleware/requireApiKey.js';
+import { validate } from '../middleware/validate.js';
+import { bookIdParams, createBookBody, updateBookBody, listBooksQuery } from '../schemas/books.schema.js';
+
+export const booksRouter = Router();
+
+// Read each line left to right: method, path, guards, validation, controller.
+// By the time a controller runs, its input is guaranteed to be valid.
+booksRouter.get('/', validate({ query: listBooksQuery }), books.list);
+booksRouter.get('/:id', validate({ params: bookIdParams }), books.getOne);
+booksRouter.post('/', requireApiKey, validate({ body: createBookBody }), books.create);
+booksRouter.patch('/:id', requireApiKey, validate({ params: bookIdParams, body: updateBookBody }), books.update);
+booksRouter.delete('/:id', requireApiKey, validate({ params: bookIdParams }), books.remove);
+</script>
+
+<p>And look how small the controller becomes. No more <code>parseId</code>, no more <code>typeof</code> checks, no more hand-built error responses:</p>
+<script type="text/plain" class="code" data-file="src/controllers/books.controller.js">
+// ------------------------------------------------------------
+// src/controllers/books.controller.js
+// Input arrives already validated in req.validated.
+// Problems are THROWN; the error handler formats them.
+// ------------------------------------------------------------
+import * as booksService from '../services/books.service.js';
+import { HttpError } from '../utils/httpError.js';
+
+export function list(req, res) {
+  // validated.query is clean: minYear is a real number, unknown keys are gone.
+  const books = booksService.list(req.validated.query);
+  res.json({ count: books.length, data: books });
+}
+
+export function getOne(req, res) {
+  const { id } = req.validated.params;   // already a positive integer
+  const book = booksService.getById(id);
+  if (!book) throw new HttpError(404, `No book with id ${id}`);
+  res.json(book);
+}
+
+export function create(req, res) {
+  const book = booksService.create(req.validated.body);
+  res.status(201).location(`/api/books/${book.id}`).json(book);
+}
+
+export function update(req, res) {
+  const { id } = req.validated.params;
+  const book = booksService.update(id, req.validated.body);
+  if (!book) throw new HttpError(404, `No book with id ${id}`);
+  res.json(book);
+}
+
+export function remove(req, res) {
+  const { id } = req.validated.params;
+  if (!booksService.remove(id)) throw new HttpError(404, `No book with id ${id}`);
+  res.status(204).end();
+}
+</script>
+
+<p>Finally, register the error handler as the <strong>very last</strong> middleware in <code>app.js</code>:</p>
+<script type="text/plain" class="code" data-file="src/app.js">
+import express from 'express';
+import { requestId } from './middleware/requestId.js';
+import { logger } from './middleware/logger.js';
+import { notFound } from './middleware/notFound.js';
+import { errorHandler } from './middleware/errorHandler.js';
+import { booksRouter } from './routes/books.routes.js';
+
+export const app = express();
+
+app.use(requestId);
+app.use(logger);
+app.use(express.json());
+
+app.get('/health', (req, res) => res.json({ status: 'ok' }));
+app.use('/api/books', booksRouter);
+
+// Order of the last two matters:
+app.use(notFound);      // 1. nothing matched -> create a 404 error
+app.use(errorHandler);  // 2. turn ANY error into a JSON response. Always last.
+</script>
+<p><code>books.service.js</code>, <code>config.js</code>, <code>server.js</code> and the other middleware don't change.</p>
+
+<h2 data-short="Run it">Run it and send bad requests</h2>
+<div class="tabs">
+<script type="text/plain" class="code" data-lang="ps" data-tab="PowerShell">
+$key = @{ 'X-API-Key' = 'dev-secret-key' }
+
+# Several problems in one body: they're all reported together
+$bad = @{ title = '   '; year = '1965'; genre = 'poetry'; isAdmin = $true } | ConvertTo-Json
+Invoke-RestMethod http://localhost:3000/api/books -Method Post -ContentType 'application/json' -Body $bad -Headers $key -SkipHttpErrorCheck | ConvertTo-Json -Depth 5
+
+# Invalid query and params
+Invoke-RestMethod "http://localhost:3000/api/books?minYear=soon&genre=romance" -SkipHttpErrorCheck | ConvertTo-Json -Depth 5
+Invoke-RestMethod http://localhost:3000/api/books/abc -SkipHttpErrorCheck | ConvertTo-Json -Depth 5
+
+# Broken JSON (trailing comma) and an empty PATCH
+Invoke-RestMethod http://localhost:3000/api/books -Method Post -ContentType 'application/json' -Body '{"title":"x",}' -Headers $key -SkipHttpErrorCheck | ConvertTo-Json -Depth 5
+Invoke-RestMethod http://localhost:3000/api/books/1 -Method Patch -ContentType 'application/json' -Body '{}' -Headers $key -SkipHttpErrorCheck | ConvertTo-Json -Depth 5
+
+# Unknown route: same JSON shape
+Invoke-RestMethod http://localhost:3000/api/nope -SkipHttpErrorCheck | ConvertTo-Json -Depth 5
+</script>
+<script type="text/plain" class="code" data-lang="sh" data-tab="curl">
+# Several problems in one body: they're all reported together
+curl -X POST http://localhost:3000/api/books -H "X-API-Key: dev-secret-key" \
+  -H "Content-Type: application/json" -d '{"title":"   ","year":"1965","genre":"poetry","isAdmin":true}'
+
+# Invalid query and params
+curl "http://localhost:3000/api/books?minYear=soon&genre=romance"
+curl http://localhost:3000/api/books/abc
+
+# Broken JSON (trailing comma) and an empty PATCH
+curl -X POST http://localhost:3000/api/books -H "X-API-Key: dev-secret-key" \
+  -H "Content-Type: application/json" -d '{"title":"x",}'
+curl -X PATCH http://localhost:3000/api/books/1 -H "X-API-Key: dev-secret-key" \
+  -H "Content-Type: application/json" -d '{}'
+
+# Unknown route: same JSON shape
+curl http://localhost:3000/api/nope
+</script>
+</div>
+<p>The first request returns all four problems, each with its location:</p>
+<script type="text/plain" class="code" data-lang="json" data-title="Response · 400 Bad Request">
+{
+  "error": {
+    "status": 400,
+    "message": "Validation failed",
+    "requestId": "6f1c0a2e-8a4b-4b7e-9d0c-2b5e3f8a1c44",
+    "details": [
+      { "in": "body", "path": "title", "message": "title cannot be empty" },
+      { "in": "body", "path": "author", "message": "Invalid input: expected string, received undefined" },
+      { "in": "body", "path": "year", "message": "Invalid input: expected number, received string" },
+      { "in": "body", "path": "genre", "message": "Invalid option: expected one of \"fantasy\"|\"sci-fi\"|\"classic\"|\"mystery\"|\"non-fiction\"" }
+    ]
+  }
+}
+</script>
+<p>Every other request, including the broken JSON and the unknown route, now answers with the same <code>{ "error": { status, message, requestId } }</code> shape. A client needs exactly one error-handling routine for your whole API.</p>
+
+<h3>Watch a crash get handled</h3>
+<p>Add this temporary route to <code>app.js</code>, just above <code>app.use(notFound)</code>:</p>
+<script type="text/plain" class="code" data-file="src/app.js (add temporarily)">
+// An async handler that fails after an await, like a database call that errors.
+app.get('/api/boom', async (req, res) => {
+  await new Promise((resolve) => setTimeout(resolve, 50)); // pretend to do async work
+  throw new Error('Database connection lost: password authentication failed for user "admin"');
+});
+</script>
+<p>Request <code>/api/boom</code>. The client receives a calm <code>500</code> with the generic message and a <code>requestId</code>. Your terminal shows the full error and stack trace, tagged with the same id. The sensitive text about the database password never reached the client. Remove the route afterwards.</p>
+
+<h2 data-short="Line by line">The important ideas, explained</h2>
+<ul class="lines">
+  <li><code>(err, req, res, next)</code><span>Four parameters make it an error handler. Even if you never call <code>next</code>, keep the parameter, or Express treats the function as normal middleware.</span></li>
+  <li><code>throw new HttpError(404, …)</code><span>Anywhere: in a controller, a middleware, a service, sync or async. Express 5 routes it to the error handler.</span></li>
+  <li><code>schema.safeParse(value)</code><span>Validates <em>and</em> transforms. You get back cleaned data: trimmed strings, coerced numbers, no unknown keys.</span></li>
+  <li><code>z.coerce.number()</code> only for params and queries<span>URLs only carry strings, so coercion is right there. JSON bodies have real types, so a string <code>"1965"</code> for a number field is a client bug worth reporting.</span></li>
+  <li><code>req.validated</code><span>Controllers read only validated input. If a value isn't in a schema, the controller can't see it by accident.</span></li>
+  <li><code>status &gt;= 500</code> → <code>console.error</code><span>Expected errors are the client's mistakes and need no log. Unexpected ones are <em>your</em> bugs, and you need every detail.</span></li>
+</ul>
+
+<div class="note"><b>400 or 422 for validation errors?</b><p>Both are common. Some APIs use 400 for "I can't read this" (broken JSON) and 422 for "I read it, but it breaks the rules" (rating 11 of 5). This course uses 400 for all invalid input to keep things simple. Whichever you pick, use it consistently.</p></div>
+
+<div class="why"><b>Can a service throw HttpError?</b><p>Lesson 5's rule was "services never touch <code>req</code> or <code>res</code>". Throwing an <code>HttpError</code> doesn't break it: it's just an error object with a number attached. Many teams let services throw <code>HttpError</code> for expected failures such as "already exists" (409). Stricter teams throw their own error types (<code>ConflictError</code>) and map them to status codes in the error handler. Both are fine. This course uses the simpler option from lesson 7 onwards.</p></div>
+
+<section class="scenario" id="scenario">
+  <span class="badge">Scenario</span>
+  <h2 data-short="Scenario">Workshop registrations</h2>
+  <p class="story">A local tech meetup runs small hands-on workshops with limited seats. People keep registering twice, signing up for full events, and typing their email wrong. Build the registration API with strict validation and clear errors, so the meetup's sign-up form can show exactly what went wrong.</p>
+  <p>Create a new project with the same structure as <code>bookshelf-api</code>, and copy in <code>httpError.js</code>, <code>validate.js</code>, <code>errorHandler.js</code>, <code>notFound.js</code> and <code>requestId.js</code>.</p>
+  <h3>Requirements</h3>
+  <ul class="reqs">
+    <li>An event has <code>id</code>, <code>title</code> (3–120 characters), <code>startsAt</code> (an ISO date-time such as <code>2030-05-01T18:00:00Z</code>, which must be in the future when created) and <code>capacity</code> (a whole number from 1 to 500).</li>
+    <li><code>GET /api/events</code> lists events with a computed <code>spotsLeft</code>. <code>?upcoming=true</code> or <code>?upcoming=false</code> filters by start time; any other value is a 400.</li>
+    <li><code>POST /api/events</code> creates an event (<code>201</code>). <code>GET /api/events/:id</code> returns one event with <code>spotsLeft</code>.</li>
+    <li><code>POST /api/events/:id/registrations</code> with <code>{ name, email }</code> registers a person. Email must be valid and is stored lowercase and trimmed, so <code>" Ana@Example.com"</code> and <code>"ana@example.com"</code> count as the same person.</li>
+    <li>Registration fails with <code>409 Conflict</code> and a specific message when the event is full, when that email is already registered, or when the event has already started. A missing event gives <code>404</code>.</li>
+    <li><code>GET /api/events/:id/registrations</code> lists registrations. <code>DELETE /api/events/:id/registrations/:registrationId</code> cancels one (<code>204</code>), which frees a spot.</li>
+    <li>Every error, including broken JSON and unknown routes, uses the <code>{ error: { status, message, requestId, details? } }</code> shape.</li>
+  </ul>
+  <details><summary>Hint 1: validating a future date-time with Zod</summary><div class="body"><p><code>z.iso.datetime({ offset: true, abort: true })</code> accepts ISO strings with <code>Z</code> or an offset like <code>+02:00</code>. <code>abort: true</code> stops further checks on failure. Chain <code>.refine((s) =&gt; new Date(s) &gt; new Date(), 'startsAt must be in the future')</code>.</p></div></details>
+  <details><summary>Hint 2: normalising emails</summary><div class="body"><p>Transform first, then validate: <code>z.string().trim().toLowerCase().pipe(z.email('must be a valid email'))</code>. <code>.pipe()</code> passes the transformed value into a second schema.</p></div></details>
+  <details><summary>Hint 3: a true/false query value</summary><div class="body"><p><code>z.enum(['true', 'false']).transform((v) =&gt; v === 'true').optional()</code> accepts only those two strings and hands your code a real boolean.</p></div></details>
+  <details><summary>Hint 4: where do the 409 checks go?</summary><div class="body"><p>In the service. "Is the event full?" is a business rule, not an input-format rule, so Zod can't know it. The service checks, and throws <code>new HttpError(409, '...')</code>.</p></div></details>
+  <details class="solution"><summary>Show a reference solution</summary><div class="body">
+<script type="text/plain" class="code" data-file="src/schemas/events.schema.js">
+import { z } from 'zod';
+
+export const eventIdParams = z.object({ id: z.coerce.number().int().positive() });
+
+export const registrationParams = z.object({
+  id: z.coerce.number().int().positive(),
+  registrationId: z.coerce.number().int().positive(),
+});
+
+export const listEventsQuery = z.object({
+  upcoming: z.enum(['true', 'false']).transform((v) => v === 'true').optional(),
+});
+
+export const createEventBody = z.object({
+  title: z.string().trim().min(3).max(120),
+  startsAt: z.iso
+    .datetime({ offset: true, abort: true, error: 'startsAt must be an ISO date-time like 2030-05-01T18:00:00Z' })
+    .refine((s) => new Date(s) > new Date(), 'startsAt must be in the future'),
+  capacity: z.number().int().min(1).max(500),
+});
+
+export const registerBody = z.object({
+  name: z.string().trim().min(1).max(100),
+  email: z.string().trim().toLowerCase().pipe(z.email('must be a valid email')),
+});
+</script>
+<script type="text/plain" class="code" data-file="src/services/events.service.js">
+import { HttpError } from '../utils/httpError.js';
+
+const events = [
+  { id: 1, title: 'Build a REST API in an evening', startsAt: '2030-03-01T17:00:00Z', capacity: 2, registrations: [] },
+  { id: 2, title: 'Intro to Git (already happened)', startsAt: '2025-01-15T17:00:00Z', capacity: 20, registrations: [] },
+];
+let nextEventId = 3;
+let nextRegistrationId = 1;
+
+// Public view of an event: no registrations array, plus the computed spotsLeft.
+const toPublic = ({ registrations, ...event }) => ({ ...event, spotsLeft: event.capacity - registrations.length });
+
+function findEvent(id) {
+  const event = events.find((e) => e.id === id);
+  if (!event) throw new HttpError(404, `No event with id ${id}`);
+  return event;
+}
+
+export function list({ upcoming } = {}) {
+  let results = events;
+  if (upcoming !== undefined) {
+    const now = new Date();
+    results = results.filter((e) => (new Date(e.startsAt) > now) === upcoming);
+  }
+  return results.map(toPublic);
+}
+
+export function getById(id) {
+  return toPublic(findEvent(id));
+}
+
+export function create(data) {
+  const event = { id: nextEventId++, ...data, registrations: [] };
+  events.push(event);
+  return toPublic(event);
+}
+
+export function listRegistrations(eventId) {
+  return findEvent(eventId).registrations;
+}
+
+export function register(eventId, { name, email }) {
+  const event = findEvent(eventId);
+
+  // Business rules, checked in a deliberate order: the most fundamental first.
+  if (new Date(event.startsAt) <= new Date()) {
+    throw new HttpError(409, 'Registration is closed: this event has already started');
+  }
+  if (event.registrations.some((r) => r.email === email)) {
+    throw new HttpError(409, 'This email is already registered for this event');
+  }
+  if (event.registrations.length >= event.capacity) {
+    throw new HttpError(409, 'This event is full');
+  }
+
+  const registration = { id: nextRegistrationId++, name, email, registeredAt: new Date().toISOString() };
+  event.registrations.push(registration);
+  return registration;
+}
+
+export function cancel(eventId, registrationId) {
+  const event = findEvent(eventId);
+  const index = event.registrations.findIndex((r) => r.id === registrationId);
+  if (index === -1) throw new HttpError(404, `Event ${eventId} has no registration ${registrationId}`);
+  event.registrations.splice(index, 1);
+}
+</script>
+<script type="text/plain" class="code" data-file="src/controllers/events.controller.js">
+import * as eventsService from '../services/events.service.js';
+
+export function list(req, res) {
+  const data = eventsService.list(req.validated.query);
+  res.json({ count: data.length, data });
+}
+
+export function getOne(req, res) {
+  res.json(eventsService.getById(req.validated.params.id));
+}
+
+export function create(req, res) {
+  const event = eventsService.create(req.validated.body);
+  res.status(201).location(`/api/events/${event.id}`).json(event);
+}
+
+export function listRegistrations(req, res) {
+  const data = eventsService.listRegistrations(req.validated.params.id);
+  res.json({ count: data.length, data });
+}
+
+export function register(req, res) {
+  const registration = eventsService.register(req.validated.params.id, req.validated.body);
+  res.status(201).json(registration);
+}
+
+export function cancel(req, res) {
+  const { id, registrationId } = req.validated.params;
+  eventsService.cancel(id, registrationId);
+  res.status(204).end();
+}
+</script>
+<script type="text/plain" class="code" data-file="src/routes/events.routes.js">
+import { Router } from 'express';
+import * as events from '../controllers/events.controller.js';
+import { validate } from '../middleware/validate.js';
+import { eventIdParams, registrationParams, listEventsQuery, createEventBody, registerBody } from '../schemas/events.schema.js';
+
+export const eventsRouter = Router();
+
+eventsRouter.get('/', validate({ query: listEventsQuery }), events.list);
+eventsRouter.post('/', validate({ body: createEventBody }), events.create);
+eventsRouter.get('/:id', validate({ params: eventIdParams }), events.getOne);
+eventsRouter.get('/:id/registrations', validate({ params: eventIdParams }), events.listRegistrations);
+eventsRouter.post('/:id/registrations', validate({ params: eventIdParams, body: registerBody }), events.register);
+eventsRouter.delete('/:id/registrations/:registrationId', validate({ params: registrationParams }), events.cancel);
+</script>
+<script type="text/plain" class="code" data-file="src/app.js">
+import express from 'express';
+import { requestId } from './middleware/requestId.js';
+import { notFound } from './middleware/notFound.js';
+import { errorHandler } from './middleware/errorHandler.js';
+import { eventsRouter } from './routes/events.routes.js';
+
+export const app = express();
+app.use(requestId);
+app.use(express.json());
+app.use('/api/events', eventsRouter);
+app.use(notFound);
+app.use(errorHandler);
+</script>
+  <p>Notice the controller has no <code>if</code> statements at all. The schemas handle format, the service handles rules, and the error handler handles responses.</p>
+  </div></details>
+</section>
+
+<h2 data-short="Check yourself">Check yourself</h2>
+<details><summary>How does Express know a middleware is an error handler?</summary><div class="body"><p>It has exactly four parameters: <code>(err, req, res, next)</code>.</p></div></details>
+<details><summary>An async controller awaits a database call that rejects. What happens in Express 5? In Express 4?</summary><div class="body"><p>In Express 5 the rejection goes to your error handler automatically. In Express 4 it was lost: the request hung and Node printed an unhandled-rejection warning, unless you wrapped the handler in try/catch and called <code>next(err)</code>.</p></div></details>
+<details><summary>Why does the error handler send a generic message for 500 errors instead of err.message?</summary><div class="body"><p>Unexpected errors can contain internal details such as SQL, file paths, hostnames or even credentials. The full error is logged on the server, and the client gets a <code>requestId</code> to report.</p></div></details>
+<details><summary>Should "this email is already registered" be checked in a Zod schema or in the service?</summary><div class="body"><p>In the service. Zod checks the shape of the input on its own. Whether the email is already registered depends on stored data, which is a business rule.</p></div></details>
+
+<nav id="lesson-foot" aria-label="Lesson navigation"></nav>
+</article>
+</main>
+</div>
+<script src="assets/app.js"></script>
+</body>
+</html>

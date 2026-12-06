@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>3 · Request bodies and full CRUD</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=JetBrains+Mono:wght@400;600&family=Outfit:wght@600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<header id="topbar"></header>
+<div class="shell">
+<nav class="sidebar" id="sidebar" aria-label="Lessons"></nav>
+<main>
+<article class="content">
+
+<header class="lesson-head">
+  <div class="kicker">Lesson 3 · about 50 minutes</div>
+  <h1>Request bodies and full CRUD</h1>
+  <p class="lede">Reading data is half an API. Now clients will send you data to create, replace, update and delete books. That means reading request bodies, checking them carefully, and choosing the right method and status code for each change.</p>
+  <div class="learn">
+    <h4>You will learn</h4>
+    <ul><li>How a JSON body travels and how <code>express.json()</code> reads it</li><li>POST, PUT, PATCH and DELETE, and when to use each</li><li>Returning <code>201</code>, <code>204</code> and a <code>Location</code> header</li></ul>
+    <ul><li>Hand-written validation, and why you never trust input</li><li>"Safe" and "idempotent" methods, in plain words</li><li>Three ways to send test requests with a body</li></ul>
+  </div>
+</header>
+<ul class="toc" id="toc"></ul>
+
+<h2 data-short="Bodies">Where request bodies come from</h2>
+<p>GET requests ask for data, so they have no body. POST, PUT and PATCH <em>carry</em> data in the body, after the headers:</p>
+<script type="text/plain" class="code" data-lang="http" data-title="A POST request with a JSON body">
+POST /api/books HTTP/1.1
+Host: localhost:3000
+# This header tells the server how to read the body. Without it, Express
+# won't know the body is JSON and won't parse it.
+Content-Type: application/json
+Content-Length: 61
+
+{"title":"Project Hail Mary","author":"Andy Weir","year":2021}
+</script>
+<p>The body arrives as a stream of raw bytes. Express does <strong>not</strong> read it by default, because not every app needs it. You switch it on with one line of <em>middleware</em>:</p>
+<script type="text/plain" class="code" data-title="The one line that makes req.body work">
+// For every request whose Content-Type is application/json:
+// read the whole body, JSON.parse it, and put the result in req.body.
+// Requests with other content types pass through untouched (req.body stays undefined).
+app.use(express.json());
+</script>
+<p>Middleware gets a whole lesson next time. For now: <code>app.use(fn)</code> runs <code>fn</code> for every request, before your routes.</p>
+
+<h3>Safe and idempotent, in plain words</h3>
+<p>These two words come up in every API discussion, and they're simpler than they sound:</p>
+<div class="scroll"><table class="tbl">
+  <tr><th>Method</th><th>Safe? <small>(changes nothing)</small></th><th>Idempotent? <small>(sending it twice = sending it once)</small></th></tr>
+  <tr><td><code>GET</code></td><td>Yes</td><td>Yes</td></tr>
+  <tr><td><code>POST</code></td><td>No</td><td><strong>No</strong>: two POSTs create two books</td></tr>
+  <tr><td><code>PUT</code></td><td>No</td><td>Yes: replacing book 7 with the same data twice leaves the same result</td></tr>
+  <tr><td><code>PATCH</code></td><td>No</td><td>Usually, but not guaranteed (think "add 1 to stock")</td></tr>
+  <tr><td><code>DELETE</code></td><td>No</td><td>Yes: after the first call the book is gone either way</td></tr>
+</table></div>
+<p>Why care? Networks fail. If a phone app sends a PUT and the connection drops before the reply arrives, it can safely send it again. Retrying a POST might create a duplicate. Choosing the right method tells clients what's safe to retry.</p>
+
+<h2 data-short="The code">The full CRUD bookshelf</h2>
+<p>New folder <code>lesson-03</code>, same setup as before. This file is longer, so read it in parts: data, a validation helper, then one route per operation.</p>
+
+<script type="text/plain" class="code" data-file="server.js">
+import express from 'express';
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+// Parse JSON request bodies into req.body (see the explanation above).
+app.use(express.json());
+
+// ------------------------------------------------------------
+// DATA (in memory, resets on restart)
+// ------------------------------------------------------------
+const books = [
+  { id: 1, title: 'The Hobbit', author: 'J.R.R. Tolkien', year: 1937, genre: 'fantasy' },
+  { id: 2, title: 'Dune', author: 'Frank Herbert', year: 1965, genre: 'sci-fi' },
+  { id: 3, title: 'Pride and Prejudice', author: 'Jane Austen', year: 1813, genre: 'classic' },
+];
+
+// The id the next new book gets. A real database does this for you (lesson 7).
+let nextId = 4;
+
+const GENRES = ['fantasy', 'sci-fi', 'classic', 'mystery', 'non-fiction'];
+
+// ------------------------------------------------------------
+// HELPERS
+// ------------------------------------------------------------
+
+// Turn an :id param into a positive integer, or null if it isn't one.
+function parseId(value) {
+  const id = Number(value);
+  return Number.isInteger(id) && id > 0 ? id : null;
+}
+
+// Check a request body and build a CLEAN book object from it.
+//
+// Rule number one of APIs: NEVER trust input. A client can send anything:
+// missing fields, wrong types, empty strings, or extra fields like
+// { "id": 1 } or { "isAdmin": true } hoping you'll save them blindly.
+//
+// So we never copy req.body directly. We copy only the fields we know,
+// one by one, after checking each. Unknown fields are simply dropped.
+//
+// `partial: true` is for PATCH, where every field is optional.
+function validateBook(input, { partial = false } = {}) {
+  const errors = [];
+  const book = {};
+
+  // --- title: required string ---
+  if (input.title === undefined) {
+    if (!partial) errors.push('title is required');
+  } else if (typeof input.title !== 'string' || input.title.trim() === '') {
+    errors.push('title must be a non-empty string');
+  } else {
+    book.title = input.title.trim();       // store the tidied-up version
+  }
+
+  // --- author: required string ---
+  if (input.author === undefined) {
+    if (!partial) errors.push('author is required');
+  } else if (typeof input.author !== 'string' || input.author.trim() === '') {
+    errors.push('author must be a non-empty string');
+  } else {
+    book.author = input.author.trim();
+  }
+
+  // --- year: optional whole number, not in the future ---
+  if (input.year !== undefined) {
+    const thisYear = new Date().getFullYear();
+    // In a JSON body, numbers arrive as real numbers (unlike query strings),
+    // so we check the type directly instead of converting.
+    if (!Number.isInteger(input.year) || input.year < 0 || input.year > thisYear) {
+      errors.push(`year must be a whole number between 0 and ${thisYear}`);
+    } else {
+      book.year = input.year;
+    }
+  }
+
+  // --- genre: optional, must be one of the known genres ---
+  if (input.genre !== undefined) {
+    if (!GENRES.includes(input.genre)) {
+      errors.push(`genre must be one of: ${GENRES.join(', ')}`);
+    } else {
+      book.genre = input.genre;
+    }
+  }
+
+  return { errors, book };
+}
+
+// ------------------------------------------------------------
+// READ — GET /api/books and GET /api/books/:id (as in lesson 2)
+// ------------------------------------------------------------
+app.get('/api/books', (req, res) => {
+  res.json({ count: books.length, data: books });
+});
+
+app.get('/api/books/:id', (req, res) => {
+  const id = parseId(req.params.id);
+  if (id === null) return res.status(400).json({ error: 'Book id must be a positive whole number' });
+
+  const book = books.find((b) => b.id === id);
+  if (!book) return res.status(404).json({ error: `No book with id ${id}` });
+
+  res.json(book);
+});
+
+// ------------------------------------------------------------
+// CREATE — POST /api/books
+// The client sends a book WITHOUT an id; the server decides the id.
+// ------------------------------------------------------------
+app.post('/api/books', (req, res) => {
+  // In Express 5, req.body is undefined when the request had no JSON body
+  // (for example, the client forgot the Content-Type header).
+  // `?? {}` swaps undefined for an empty object so validation can report
+  // "title is required" instead of crashing on undefined.title.
+  const { errors, book } = validateBook(req.body ?? {});
+
+  if (errors.length > 0) {
+    // 400 + a list of every problem, so the client can fix them all at once.
+    return res.status(400).json({ error: 'Invalid book', details: errors });
+  }
+
+  // Build the stored record: server-controlled id first, then the clean fields.
+  const created = { id: nextId++, ...book };
+  books.push(created);
+
+  // 201 Created is the correct status for "a new resource now exists".
+  // The Location header tells the client the URL of the new resource.
+  // We also return the created book, so the client learns its id right away.
+  res.status(201).location(`/api/books/${created.id}`).json(created);
+});
+
+// ------------------------------------------------------------
+// REPLACE — PUT /api/books/:id
+// PUT means "here is the COMPLETE new version". Required fields must all
+// be present, and optional fields the client leaves out are removed.
+// ------------------------------------------------------------
+app.put('/api/books/:id', (req, res) => {
+  const id = parseId(req.params.id);
+  if (id === null) return res.status(400).json({ error: 'Book id must be a positive whole number' });
+
+  // findIndex gives the POSITION in the array, which we need to replace it.
+  const index = books.findIndex((b) => b.id === id);
+  if (index === -1) return res.status(404).json({ error: `No book with id ${id}` });
+
+  const { errors, book } = validateBook(req.body ?? {});   // full validation
+  if (errors.length > 0) return res.status(400).json({ error: 'Invalid book', details: errors });
+
+  // Replace the whole record. The id comes from the URL, never from the body.
+  books[index] = { id, ...book };
+  res.json(books[index]);
+});
+
+// ------------------------------------------------------------
+// UPDATE — PATCH /api/books/:id
+// PATCH means "change only these fields". Everything else stays as it was.
+// ------------------------------------------------------------
+app.patch('/api/books/:id', (req, res) => {
+  const id = parseId(req.params.id);
+  if (id === null) return res.status(400).json({ error: 'Book id must be a positive whole number' });
+
+  const index = books.findIndex((b) => b.id === id);
+  if (index === -1) return res.status(404).json({ error: `No book with id ${id}` });
+
+  const { errors, book: changes } = validateBook(req.body ?? {}, { partial: true });
+  if (errors.length > 0) return res.status(400).json({ error: 'Invalid book', details: errors });
+
+  // An empty PATCH is almost certainly a client mistake; say so.
+  if (Object.keys(changes).length === 0) {
+    return res.status(400).json({ error: 'Send at least one field to change' });
+  }
+
+  // Spread order matters: the old record first, then the changes on top,
+  // so changed fields overwrite and untouched fields survive.
+  books[index] = { ...books[index], ...changes };
+  res.json(books[index]);
+});
+
+// ------------------------------------------------------------
+// DELETE — DELETE /api/books/:id
+// ------------------------------------------------------------
+app.delete('/api/books/:id', (req, res) => {
+  const id = parseId(req.params.id);
+  if (id === null) return res.status(400).json({ error: 'Book id must be a positive whole number' });
+
+  const index = books.findIndex((b) => b.id === id);
+  if (index === -1) return res.status(404).json({ error: `No book with id ${id}` });
+
+  // splice(index, 1) removes one item at that position, changing the array in place.
+  books.splice(index, 1);
+
+  // 204 No Content: success, and deliberately no body.
+  // .end() finishes the response without sending anything.
+  res.status(204).end();
+});
+
+app.listen(PORT, (error) => {
+  if (error) throw error;
+  console.log(`Bookshelf API on http://localhost:${PORT}`);
+});
+</script>
+
+<h2 data-short="Send bodies">Sending requests with a body</h2>
+<p>The browser address bar can't send POST requests, so pick one of these three tools. All of them send the same HTTP.</p>
+
+<h3>Option A: PowerShell or curl</h3>
+<p>Run these in order and watch how the data changes after each one:</p>
+<div class="tabs">
+<script type="text/plain" class="code" data-lang="ps" data-tab="PowerShell">
+# 1. CREATE. Build the body as a PowerShell hashtable, then convert it to JSON.
+$body = @{ title = 'Project Hail Mary'; author = 'Andy Weir'; year = 2021; genre = 'sci-fi' } | ConvertTo-Json
+Invoke-RestMethod http://localhost:3000/api/books -Method Post -ContentType 'application/json' -Body $body
+
+# -StatusCodeVariable (PowerShell 7) captures the status code so you can check it was 201
+Invoke-RestMethod http://localhost:3000/api/books -Method Post -ContentType 'application/json' -Body $body -StatusCodeVariable status
+$status
+
+# 2. PATCH: change one field of book 4
+$patch = @{ year = 2020 } | ConvertTo-Json
+Invoke-RestMethod http://localhost:3000/api/books/4 -Method Patch -ContentType 'application/json' -Body $patch
+
+# 3. PUT: replace book 4 entirely (no year or genre sent, so they're removed)
+$put = @{ title = 'Project Hail Mary'; author = 'Andy Weir' } | ConvertTo-Json
+Invoke-RestMethod http://localhost:3000/api/books/4 -Method Put -ContentType 'application/json' -Body $put
+
+# 4. DELETE, then look at the status code (expect 204)
+Invoke-WebRequest http://localhost:3000/api/books/4 -Method Delete | Select-Object StatusCode
+
+# 5. A bad request. -SkipHttpErrorCheck (PowerShell 7) shows the 400 body instead of throwing.
+$bad = @{ title = ''; year = 3000; genre = 'poetry'; isAdmin = $true } | ConvertTo-Json
+Invoke-RestMethod http://localhost:3000/api/books -Method Post -ContentType 'application/json' -Body $bad -SkipHttpErrorCheck
+</script>
+<script type="text/plain" class="code" data-lang="sh" data-tab="curl">
+# 1. CREATE. -X sets the method, -H adds a header, -d is the body. -i shows status + headers.
+curl -i -X POST http://localhost:3000/api/books \
+  -H "Content-Type: application/json" \
+  -d '{"title":"Project Hail Mary","author":"Andy Weir","year":2021,"genre":"sci-fi"}'
+
+# 2. PATCH: change one field of book 4
+curl -X PATCH http://localhost:3000/api/books/4 \
+  -H "Content-Type: application/json" -d '{"year":2020}'
+
+# 3. PUT: replace book 4 entirely (no year or genre sent, so they're removed)
+curl -X PUT http://localhost:3000/api/books/4 \
+  -H "Content-Type: application/json" -d '{"title":"Project Hail Mary","author":"Andy Weir"}'
+
+# 4. DELETE, then look at the status line (expect 204)
+curl -i -X DELETE http://localhost:3000/api/books/4
+
+# 5. A bad request
+curl -i -X POST http://localhost:3000/api/books \
+  -H "Content-Type: application/json" \
+  -d '{"title":"","year":3000,"genre":"poetry","isAdmin":true}'
+</script>
+</div>
+<p>The create request returns <code>201</code> and a <code>Location: /api/books/4</code> header. The bad request returns every problem at once, and <code>isAdmin</code> isn't mentioned at all, because unknown fields are silently dropped:</p>
+<script type="text/plain" class="code" data-lang="json" data-title="Response · 400 Bad Request">
+{
+  "error": "Invalid book",
+  "details": [
+    "title must be a non-empty string",
+    "author is required",
+    "year must be a whole number between 0 and 2026",
+    "genre must be one of: fantasy, sci-fi, classic, mystery, non-fiction"
+  ]
+}
+</script>
+
+<h3>Option B: a <code>.http</code> file in VS Code</h3>
+<p>Install the <strong>REST Client</strong> extension, create <code>requests.http</code> in your project, and a small "Send Request" link appears above each request. This is the most comfortable option for daily work, and the file doubles as documentation.</p>
+<script type="text/plain" class="code" data-lang="http" data-file="requests.http">
+# Variables start with @ and are used as {{name}}
+@base = http://localhost:3000/api
+
+### List books
+GET {{base}}/books
+
+### Create a book
+POST {{base}}/books
+Content-Type: application/json
+
+{
+  "title": "Project Hail Mary",
+  "author": "Andy Weir",
+  "year": 2021,
+  "genre": "sci-fi"
+}
+
+### Change one field
+PATCH {{base}}/books/4
+Content-Type: application/json
+
+{ "year": 2020 }
+
+### Delete it
+DELETE {{base}}/books/4
+</script>
+<p><strong>Option C:</strong> a graphical client such as Postman, Insomnia or Bruno. They're fine, but learn the command line too: it's what you'll use in documentation and when debugging servers.</p>
+
+<h2 data-short="Line by line">The important lines, explained</h2>
+<ul class="lines">
+  <li><code>app.use(express.json())</code><span>Without this, <code>req.body</code> is always <code>undefined</code>. It must come <em>before</em> the routes that need it, because Express runs things in order.</span></li>
+  <li><code>validateBook(input, { partial })</code><span>One function serves POST and PUT (everything required) and PATCH (nothing required, but anything sent must be valid). One set of rules means they can't drift apart.</span></li>
+  <li><code>const book = {}</code> + copying fields one by one<span>This is an <strong>allow-list</strong>. Only fields you named can reach your data. Copying <code>req.body</code> directly would let a client set <code>id</code>, or any field you add later, like <code>role</code>. That attack is called <em>mass assignment</em>.</span></li>
+  <li><code>req.body ?? {}</code><span>Express 5 leaves <code>req.body</code> undefined when there's no JSON body. The fallback turns a crash (500) into a helpful validation message (400).</span></li>
+  <li><code>res.status(201).location(…)</code><span>Status, header and body chained in one statement. <code>status</code> and <code>location</code> return <code>res</code>; <code>json</code> sends it.</span></li>
+  <li><code>{ id, ...book }</code> in PUT<span>The id comes from the URL, never the body. A client can't move book 4 to id 1 by sending <code>"id": 1</code>.</span></li>
+  <li><code>{ ...books[index], ...changes }</code> in PATCH<span>Later spreads win. Old values fill in everything; changes overwrite only what was sent.</span></li>
+  <li><code>res.status(204).end()</code><span>A 204 must not have a body, so use <code>end()</code> rather than <code>json()</code>.</span></li>
+</ul>
+
+<div class="note"><b>PUT can also create</b><p>Some APIs let <code>PUT /books/99</code> create book 99 if it doesn't exist, which is called an "upsert". That's useful when the <em>client</em> chooses ids, such as usernames. When the server chooses ids, as here, a 404 is the clearer answer.</p></div>
+
+<h2 data-short="Break it">Break it on purpose</h2>
+<ol class="steps">
+  <li><p><strong>Comment out</strong> <code>app.use(express.json())</code> and create a book. You get <code>400 "title is required"</code> even though you sent a title: the body was never read. Now also remove <code>?? {}</code> from the POST route and try again. It's a <code>500</code>, and the terminal shows <code>TypeError: Cannot read properties of undefined</code>. Restore both lines.</p></li>
+  <li><p><strong>Send broken JSON</strong>, for example <code>{"title": "Oops",}</code> with a trailing comma. <code>express.json()</code> rejects it with a 400 before your route runs, but the reply is an HTML error page. Lesson 6 turns it into a clean JSON error.</p></li>
+  <li><p><strong>Forget the Content-Type header</strong>: in curl, drop the <code>-H</code> line. curl then sends <code>application/x-www-form-urlencoded</code>, <code>express.json()</code> skips the request, and you get "title is required". Whenever a body seems to vanish, check the Content-Type first.</p></li>
+</ol>
+
+<section class="scenario" id="scenario">
+  <span class="badge">Scenario</span>
+  <h2 data-short="Scenario">The shared-house chores API</h2>
+  <p class="story">Three housemates, Ana, Ben and Cleo, keep arguing about chores. One of them is building a small app with a list of chores, who's assigned, and a big "done" button. They need the API behind it.</p>
+  <h3>Requirements</h3>
+  <ul class="reqs">
+    <li>A chore has <code>id</code>, <code>title</code> (required, 1–100 characters after trimming), <code>assignee</code> (required, one of <code>Ana</code>, <code>Ben</code>, <code>Cleo</code>), <code>done</code> (boolean, defaults to <code>false</code>) and an optional <code>dueDate</code> as a <code>"YYYY-MM-DD"</code> string.</li>
+    <li>Full CRUD at <code>/api/chores</code> with the correct methods and status codes: list, read one, create (<code>201</code> + <code>Location</code>), replace, partial update and delete (<code>204</code>).</li>
+    <li><code>GET /api/chores?assignee=Ben&amp;done=false</code> filters the list. <code>done</code> in the query string arrives as the text <code>"true"</code> or <code>"false"</code>.</li>
+    <li><code>POST /api/chores/:id/complete</code> marks a chore as done and returns it. Calling it again on a finished chore still returns <code>200</code>.</li>
+    <li><code>DELETE /api/chores?done=true</code> deletes all finished chores at once and returns <code>200</code> with <code>{ "deleted": 2 }</code>. Without <code>?done=true</code> it returns <code>400</code>, so nobody wipes the whole list by accident.</li>
+  </ul>
+  <details><summary>Hint 1: checking the date format</summary><div class="body"><p>A regular expression checks the shape: <code>/^\d{4}-\d{2}-\d{2}$/.test(value)</code>. Then check it's a real date: <code>!Number.isNaN(Date.parse(value))</code> rejects <code>2026-13-45</code>.</p></div></details>
+  <details><summary>Hint 2: "action" endpoints</summary><div class="body"><p><code>/complete</code> isn't a resource, it's an action. Pure REST would use <code>PATCH /api/chores/7</code> with <code>{"done": true}</code>, and you should support that too. Many real APIs also offer action endpoints like this for clarity. Use <code>POST</code> for them, since actions aren't reads.</p></div></details>
+  <details><summary>Hint 3: deleting many items from an array</summary><div class="body"><p>Count first, then filter: <code>const before = chores.length; chores = chores.filter(c =&gt; !c.done); const deleted = before - chores.length;</code>. That needs <code>let chores</code> instead of <code>const</code>.</p></div></details>
+  <details class="solution"><summary>Show a reference solution</summary><div class="body">
+<script type="text/plain" class="code" data-file="server.js">
+import express from 'express';
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+app.use(express.json());
+
+const PEOPLE = ['Ana', 'Ben', 'Cleo'];
+// `let` because the bulk delete replaces the whole array.
+let chores = [
+  { id: 1, title: 'Take out the bins', assignee: 'Ben', done: false, dueDate: '2026-12-05' },
+  { id: 2, title: 'Clean the bathroom', assignee: 'Cleo', done: true },
+  { id: 3, title: 'Buy washing-up liquid', assignee: 'Ana', done: false },
+];
+let nextId = 4;
+
+const parseId = (v) => { const id = Number(v); return Number.isInteger(id) && id > 0 ? id : null; };
+
+function isValidDate(value) {
+  return typeof value === 'string'
+    && /^\d{4}-\d{2}-\d{2}$/.test(value)       // right shape: 4-2-2 digits
+    && !Number.isNaN(Date.parse(value));        // and a real calendar date
+}
+
+function validateChore(input, { partial = false } = {}) {
+  const errors = [];
+  const chore = {};
+
+  if (input.title === undefined) {
+    if (!partial) errors.push('title is required');
+  } else if (typeof input.title !== 'string' || input.title.trim().length < 1 || input.title.trim().length > 100) {
+    errors.push('title must be 1-100 characters');
+  } else chore.title = input.title.trim();
+
+  if (input.assignee === undefined) {
+    if (!partial) errors.push('assignee is required');
+  } else if (!PEOPLE.includes(input.assignee)) {
+    errors.push(`assignee must be one of: ${PEOPLE.join(', ')}`);
+  } else chore.assignee = input.assignee;
+
+  if (input.done !== undefined) {
+    if (typeof input.done !== 'boolean') errors.push('done must be true or false');
+    else chore.done = input.done;
+  }
+
+  if (input.dueDate !== undefined) {
+    if (!isValidDate(input.dueDate)) errors.push('dueDate must be a real date as YYYY-MM-DD');
+    else chore.dueDate = input.dueDate;
+  }
+
+  return { errors, chore };
+}
+
+// Small helper: find by the :id param or send the right error.
+// Returns the index, or -1 after it has ALREADY responded.
+function findIndexOrRespond(req, res) {
+  const id = parseId(req.params.id);
+  if (id === null) { res.status(400).json({ error: 'id must be a positive whole number' }); return -1; }
+  const index = chores.findIndex((c) => c.id === id);
+  if (index === -1) res.status(404).json({ error: `No chore with id ${id}` });
+  return index;
+}
+
+app.get('/api/chores', (req, res) => {
+  const { assignee, done } = req.query;
+  let results = chores;
+  if (assignee) results = results.filter((c) => c.assignee === assignee);
+  if (done !== undefined) {
+    if (done !== 'true' && done !== 'false') return res.status(400).json({ error: 'done must be true or false' });
+    results = results.filter((c) => c.done === (done === 'true'));   // "true" -> true
+  }
+  res.json({ count: results.length, data: results });
+});
+
+app.get('/api/chores/:id', (req, res) => {
+  const index = findIndexOrRespond(req, res);
+  if (index === -1) return;                       // the helper already responded
+  res.json(chores[index]);
+});
+
+app.post('/api/chores', (req, res) => {
+  const { errors, chore } = validateChore(req.body ?? {});
+  if (errors.length) return res.status(400).json({ error: 'Invalid chore', details: errors });
+  const created = { id: nextId++, done: false, ...chore };   // done defaults to false
+  chores.push(created);
+  res.status(201).location(`/api/chores/${created.id}`).json(created);
+});
+
+app.put('/api/chores/:id', (req, res) => {
+  const index = findIndexOrRespond(req, res);
+  if (index === -1) return;
+  const { errors, chore } = validateChore(req.body ?? {});
+  if (errors.length) return res.status(400).json({ error: 'Invalid chore', details: errors });
+  chores[index] = { id: chores[index].id, done: false, ...chore };
+  res.json(chores[index]);
+});
+
+app.patch('/api/chores/:id', (req, res) => {
+  const index = findIndexOrRespond(req, res);
+  if (index === -1) return;
+  const { errors, chore } = validateChore(req.body ?? {}, { partial: true });
+  if (errors.length) return res.status(400).json({ error: 'Invalid chore', details: errors });
+  if (Object.keys(chore).length === 0) return res.status(400).json({ error: 'Send at least one field to change' });
+  chores[index] = { ...chores[index], ...chore };
+  res.json(chores[index]);
+});
+
+// Action endpoint. Idempotent in practice: completing twice changes nothing.
+app.post('/api/chores/:id/complete', (req, res) => {
+  const index = findIndexOrRespond(req, res);
+  if (index === -1) return;
+  chores[index].done = true;
+  res.json(chores[index]);
+});
+
+// Bulk delete, guarded by an explicit query flag.
+// Declared on '/api/chores' (no :id), so it never clashes with the single delete.
+app.delete('/api/chores', (req, res) => {
+  if (req.query.done !== 'true') {
+    return res.status(400).json({ error: 'Add ?done=true to delete all finished chores' });
+  }
+  const before = chores.length;
+  chores = chores.filter((c) => !c.done);
+  res.json({ deleted: before - chores.length });
+});
+
+app.delete('/api/chores/:id', (req, res) => {
+  const index = findIndexOrRespond(req, res);
+  if (index === -1) return;
+  chores.splice(index, 1);
+  res.status(204).end();
+});
+
+app.listen(PORT, (error) => {
+  if (error) throw error;
+  console.log(`Chores API on http://localhost:${PORT}`);
+});
+</script>
+  <p>The <code>findIndexOrRespond</code> helper works, but "returns -1 after it already responded" is awkward to read. Lesson 4 replaces it with middleware that loads the chore and attaches it to <code>req</code>.</p>
+  </div></details>
+</section>
+
+<h2 data-short="Check yourself">Check yourself</h2>
+<details><summary>Your POST route always says "title is required", even though you send one. What do you check first?</summary><div class="body"><p>That <code>app.use(express.json())</code> exists and comes before the route, and that the request has the header <code>Content-Type: application/json</code>.</p></div></details>
+<details><summary>Why not just do books.push({ id: nextId++, ...req.body })?</summary><div class="body"><p>It saves whatever the client sends: wrong types, missing fields, or extra fields such as <code>role</code>, and it lets the client overwrite <code>id</code> because later spreads win. Validate, then copy known fields only.</p></div></details>
+<details><summary>PUT or PATCH: a client wants to change only a book's year. Which should it use?</summary><div class="body"><p>PATCH with <code>{"year": 2020}</code>. A PUT with only the year would replace the whole book and fail validation, because title and author are missing.</p></div></details>
+<details><summary>Which status codes do POST and DELETE return on success, and what's special about each?</summary><div class="body"><p>POST returns <code>201 Created</code>, ideally with a <code>Location</code> header and the created object. DELETE returns <code>204 No Content</code> with no body at all.</p></div></details>
+
+<nav id="lesson-foot" aria-label="Lesson navigation"></nav>
+</article>
+</main>
+</div>
+<script src="assets/app.js"></script>
+</body>
+</html>

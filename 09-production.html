@@ -1,0 +1,588 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>9 · Production-grade API patterns</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=JetBrains+Mono:wght@400;600&family=Outfit:wght@600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<header id="topbar"></header>
+<div class="shell">
+<nav class="sidebar" id="sidebar" aria-label="Lessons"></nav>
+<main>
+<article class="content">
+
+<header class="lesson-head">
+  <div class="kicker">Lesson 9 · about 55 minutes</div>
+  <h1>Production-grade API patterns</h1>
+  <p class="lede">Your API works. This lesson makes it ready for real traffic: lists that don't send 50,000 rows at once, sorting that can't be abused, browsers allowed in on purpose, security headers, rate limits, a health check that tells the truth, and a clean shutdown.</p>
+  <div class="learn">
+    <h4>You will learn</h4>
+    <ul><li>Offset pagination with <code>meta</code> and <code>links</code></li><li>Safe, whitelisted multi-field sorting</li><li>CORS: what it is and what it isn't</li></ul>
+    <ul><li>Security headers with helmet, body size limits</li><li>Rate limiting with express-rate-limit</li><li>Health checks, graceful shutdown and versioning</li></ul>
+  </div>
+</header>
+<ul class="toc" id="toc"></ul>
+
+<h2 data-short="Install">Install three packages</h2>
+<p>Continue in <code>bookshelf-api</code>. Each package does one well-tested job you shouldn't write yourself:</p>
+<div class="tabs">
+<script type="text/plain" class="code" data-lang="ps" data-tab="PowerShell">
+# helmet: security headers · cors: browser access rules · express-rate-limit: request limits
+npm install helmet cors express-rate-limit
+</script>
+<script type="text/plain" class="code" data-lang="sh" data-tab="curl">
+# helmet: security headers · cors: browser access rules · express-rate-limit: request limits
+npm install helmet cors express-rate-limit
+</script>
+</div>
+
+<h2 data-short="Pagination">Pagination: never return everything</h2>
+<p><code>GET /api/books</code> returns every row. With 7 books that's fine. With 50,000 it's a multi-megabyte response that's slow for the server, the network and the phone that receives it. <strong>Pagination</strong> returns one page at a time and tells the client how to get the others.</p>
+<p>The request: <code>GET /api/books?page=2&amp;pageSize=3&amp;sort=-year,title</code>. The response we're building:</p>
+<script type="text/plain" class="code" data-lang="json" data-title="Response · 200 OK">
+{
+  "count": 3,
+  "data": [ "...three books..." ],
+  "meta": { "page": 2, "pageSize": 3, "total": 7, "totalPages": 3 },
+  "links": {
+    "self":  "/api/books?page=2&pageSize=3&sort=-year%2Ctitle",
+    "first": "/api/books?page=1&pageSize=3&sort=-year%2Ctitle",
+    "prev":  "/api/books?page=1&pageSize=3&sort=-year%2Ctitle",
+    "next":  "/api/books?page=3&pageSize=3&sort=-year%2Ctitle",
+    "last":  "/api/books?page=3&pageSize=3&sort=-year%2Ctitle"
+  }
+}
+</script>
+<ul class="lines">
+  <li><code>count</code> kept<span>Clients from earlier lessons read <code>count</code> and <code>data</code>. <em>Adding</em> fields to a response never breaks a client, but removing or renaming them does. Now <code>count</code> means "items on this page".</span></li>
+  <li><code>meta.total</code><span>Lets an interface show "Page 2 of 3" or "7 results".</span></li>
+  <li><code>links</code><span>Ready-made URLs, so clients don't have to rebuild query strings themselves. <code>prev</code> and <code>next</code> are <code>null</code> at the edges.</span></li>
+  <li><code>sort=-year,title</code><span>A common convention: a comma-separated list of fields, and a leading <code>-</code> means descending. "Newest first, then by title."</span></li>
+</ul>
+
+<h3>The schema: validate page, size and sort</h3>
+<script type="text/plain" class="code" data-file="src/schemas/books.schema.js">
+import { z } from 'zod';
+
+export const GENRES = ['fantasy', 'sci-fi', 'classic', 'mystery', 'non-fiction'];
+// The ONLY fields a client may sort by. Anything else is rejected.
+export const SORT_FIELDS = ['id', 'title', 'author', 'year', 'createdAt'];
+const thisYear = new Date().getFullYear();
+
+export const bookIdParams = z.object({
+  id: z.coerce.number().int().positive(),
+});
+
+export const createBookBody = z.object({
+  title: z.string().trim().min(1, 'title cannot be empty').max(200),
+  author: z.string().trim().min(1, 'author cannot be empty').max(100),
+  year: z.number().int().min(0).max(thisYear).optional(),
+  genre: z.enum(GENRES).optional(),
+});
+
+export const updateBookBody = createBookBody
+  .partial()
+  .refine((changes) => Object.keys(changes).length > 0, 'Send at least one field to change');
+
+export const listBooksQuery = z.object({
+  genre: z.enum(GENRES).optional(),
+  author: z.string().trim().min(1).optional(),
+  minYear: z.coerce.number().int().optional(),
+  q: z.string().trim().min(1).optional(),
+
+  // NEW: pagination. .default() fills the value in when it's missing.
+  page: z.coerce.number().int().min(1).default(1),
+  // A maximum is essential: without it, ?pageSize=1000000 undoes pagination.
+  pageSize: z.coerce.number().int().min(1).max(100).default(10),
+
+  // NEW: sorting. "-year,title" -> [{ field: 'year', direction: 'DESC' }, { field: 'title', direction: 'ASC' }]
+  sort: z
+    .string()
+    .default('id')
+    // First check every field is allowed (a leading "-" is stripped for the check)...
+    .refine(
+      (value) => value.split(',').every((f) => SORT_FIELDS.includes(f.replace(/^-/, ''))),
+      `sort can only use: ${SORT_FIELDS.join(', ')} (prefix with - for descending)`,
+    )
+    // ...then turn the string into a structured list. transform() only runs if the refine passed.
+    .transform((value) =>
+      value.split(',').map((f) =>
+        f.startsWith('-') ? { field: f.slice(1), direction: 'DESC' } : { field: f, direction: 'ASC' },
+      ),
+    ),
+});
+</script>
+
+<h3>The service: LIMIT, OFFSET and a safe ORDER BY</h3>
+<p>In <code>src/services/books.service.js</code>, add the <code>SORT_COLUMNS</code> map and <strong>replace the <code>list()</code> function</strong>. The rest of the file stays as it is.</p>
+<script type="text/plain" class="code" data-title="src/services/books.service.js — add SORT_COLUMNS, replace list()">
+// API field name -> database column. Like UPDATABLE_COLUMNS, this fixed map
+// is what makes the dynamic ORDER BY safe: column names can't be ? placeholders,
+// so only names written HERE can ever reach the SQL.
+const SORT_COLUMNS = { id: 'id', title: 'title', author: 'author', year: 'year', createdAt: 'created_at' };
+
+// Now returns { items, total } instead of a plain array.
+export function list({ genre, author, minYear, q, page = 1, pageSize = 10, sort = [{ field: 'id', direction: 'ASC' }] } = {}) {
+  const conditions = [];
+  const params = [];
+  if (genre) { conditions.push('genre = ?'); params.push(genre); }
+  if (author) { conditions.push('author LIKE ?'); params.push(`%${author}%`); }
+  if (minYear !== undefined) { conditions.push('year >= ?'); params.push(minYear); }
+  if (q) { conditions.push('title LIKE ?'); params.push(`%${q}%`); }
+  const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+
+  // ORDER BY built from the validated sort list. direction is 'ASC' or 'DESC',
+  // values our own schema produced, never raw client text.
+  // ", id" at the end breaks ties, so the order is fully stable: without it,
+  // two books from the same year could swap places between page requests,
+  // and one might show up on two pages while another appears on none.
+  const orderBy = sort.map(({ field, direction }) => `${SORT_COLUMNS[field]} ${direction}`).join(', ');
+
+  // Query 1: how many rows match in total (for meta.total).
+  const { total } = db.prepare(`SELECT COUNT(*) AS total FROM books ${where}`).get(...params);
+
+  // Query 2: just this page. OFFSET skips the rows of earlier pages:
+  // page 1 -> skip 0, page 2 -> skip pageSize, page 3 -> skip 2 * pageSize...
+  const rows = db
+    .prepare(`SELECT * FROM books ${where} ORDER BY ${orderBy}, id LIMIT ? OFFSET ?`)
+    .all(...params, pageSize, (page - 1) * pageSize);
+
+  return { items: rows.map(toBook), total };
+}
+</script>
+
+<h3>The controller: build meta and links</h3>
+<p>In <code>src/controllers/books.controller.js</code>, add the <code>pageLinks</code> helper and <strong>replace the <code>list()</code> function</strong>:</p>
+<script type="text/plain" class="code" data-title="src/controllers/books.controller.js — add pageLinks, replace list()">
+// Build a URL for another page of the SAME query: same filters and sort,
+// different page number. We start from the client's original query string.
+function pageLinks(req, page, totalPages) {
+  const path = req.originalUrl.split('?')[0];          // "/api/books"
+  const link = (n) => {
+    const params = new URLSearchParams(req.query);    // copy of the incoming query
+    params.set('page', String(n));                    // ...with the page replaced
+    return `${path}?${params}`;
+  };
+  const last = Math.max(totalPages, 1);
+  return {
+    self: link(page),
+    first: link(1),
+    prev: page > 1 ? link(page - 1) : null,
+    next: page < totalPages ? link(page + 1) : null,
+    last: link(last),
+  };
+}
+
+export function list(req, res) {
+  const query = req.validated.query;                  // page, pageSize and sort have defaults
+  const { items, total } = booksService.list(query);
+  const totalPages = Math.ceil(total / query.pageSize);
+
+  res.json({
+    count: items.length,
+    data: items,
+    meta: { page: query.page, pageSize: query.pageSize, total, totalPages },
+    links: pageLinks(req, query.page, totalPages),
+  });
+}
+</script>
+<div class="note"><b>Offset pagination's weak spot</b><p>If someone adds a book while a user is between page 1 and page 2, every row shifts down by one, and the user sees one book twice. For admin screens that's fine. For infinite-scroll feeds, APIs use <em>cursor</em> pagination instead: "give me 10 items after this one". You'll build it in this lesson's scenario.</p></div>
+
+<h2 data-short="CORS">CORS: letting browsers in, on purpose</h2>
+<p>Suppose a React app on <code>http://localhost:5173</code> calls your API on <code>http://localhost:3000</code>. Different port means different <em>origin</em>, and browsers block JavaScript from reading cross-origin responses unless the server says it's OK, using headers like <code>Access-Control-Allow-Origin</code>. That permission system is <strong>CORS</strong>, short for Cross-Origin Resource Sharing.</p>
+<div class="warn"><b>CORS is not security for your API</b><p>CORS only controls what <em>browsers</em> let web pages read. curl, Postman, mobile apps and servers ignore it completely. It protects your <em>users</em> from malicious websites making requests with their credentials. Your own authentication and authorization still do all the protecting of your data.</p></div>
+<p>The list of allowed origins goes in <code>.env</code>, because it differs between your machine and production:</p>
+<script type="text/plain" class="code" data-lang="env" data-file=".env">
+PORT=3000
+DB_FILE=data/bookshelf.db
+JWT_SECRET=replace-me-with-the-64-character-hex-string-you-generated
+JWT_EXPIRES_IN=1h
+# Comma-separated websites (origins) whose JavaScript may call this API.
+CORS_ORIGINS=http://localhost:5173,http://localhost:3001
+# How many proxies sit in front of the app (0 locally, often 1 in production).
+TRUST_PROXY=0
+</script>
+<script type="text/plain" class="code" data-file="src/config.js">
+function required(name) {
+  const value = process.env[name];
+  if (!value) {
+    throw new Error(`Missing environment variable ${name}. Copy .env.example to .env and fill it in.`);
+  }
+  return value;
+}
+
+const jwtSecret = required('JWT_SECRET');
+if (jwtSecret.length < 32) {
+  throw new Error('JWT_SECRET must be at least 32 characters. Generate one with crypto.randomBytes(32).');
+}
+
+export const config = {
+  env: process.env.NODE_ENV ?? 'development',
+  port: Number(process.env.PORT ?? 3000),
+  dbFile: process.env.DB_FILE ?? 'data/bookshelf.db',
+  jwtSecret,
+  jwtExpiresIn: process.env.JWT_EXPIRES_IN ?? '1h',
+
+  // NEW: "a,b , c" -> ['a', 'b', 'c']; empty or missing -> [] (no browser origins allowed)
+  corsOrigins: (process.env.CORS_ORIGINS ?? '')
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter(Boolean),
+
+  // NEW: see the "trust proxy" note in app.js
+  trustProxy: Number(process.env.TRUST_PROXY ?? 0),
+};
+</script>
+<p>Add the two new lines (<code>CORS_ORIGINS</code> and <code>TRUST_PROXY</code>) to <code>.env.example</code> as well.</p>
+
+<h2 data-short="Rate limits">Rate limits</h2>
+<p>You built a rate limiter by hand in lesson 4's scenario. The <code>express-rate-limit</code> package does the same job with the edge cases handled: standard headers, IPv6 addresses, and pluggable stores for when you run several servers.</p>
+<script type="text/plain" class="code" data-file="src/middleware/rateLimits.js">
+// ------------------------------------------------------------
+// src/middleware/rateLimits.js
+// ------------------------------------------------------------
+import { rateLimit } from 'express-rate-limit';
+import { config } from '../config.js';
+import { HttpError } from '../utils/httpError.js';
+
+const FIFTEEN_MINUTES = 15 * 60 * 1000;
+
+// Settings shared by every limiter.
+const shared = {
+  // Send the standard RateLimit and RateLimit-Policy headers, so well-behaved
+  // clients can see their remaining budget. Skip the old X-RateLimit-* ones.
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  // Automated tests send many requests quickly; don't limit them.
+  skip: () => config.env === 'test',
+  // Over the limit: hand a 429 to OUR error handler, so the response has the
+  // same JSON shape as every other error. The library sets Retry-After itself.
+  handler: (req, res, next) => {
+    next(new HttpError(429, 'Too many requests. Please wait a moment and try again.'));
+  },
+};
+
+// General limit for the whole API: generous, it only stops floods.
+export const apiLimiter = rateLimit({
+  ...shared,
+  windowMs: FIFTEEN_MINUTES,
+  limit: 300,          // requests per IP per window
+});
+
+// Strict limit for login and register, the targets of password-guessing bots.
+export const authLimiter = rateLimit({
+  ...shared,
+  windowMs: FIFTEEN_MINUTES,
+  limit: 10,
+  // Only FAILED attempts count. A user who logs in fine is never blocked,
+  // but a bot trying passwords quickly is.
+  skipSuccessfulRequests: true,
+});
+</script>
+<script type="text/plain" class="code" data-file="src/routes/auth.routes.js">
+import { Router } from 'express';
+import * as auth from '../controllers/auth.controller.js';
+import { validate } from '../middleware/validate.js';
+import { requireAuth } from '../middleware/auth.js';
+import { authLimiter } from '../middleware/rateLimits.js';
+import { registerBody, loginBody } from '../schemas/auth.schema.js';
+
+export const authRouter = Router();
+
+// The limiter goes FIRST: blocked requests shouldn't even cost a password hash.
+authRouter.post('/register', authLimiter, validate({ body: registerBody }), auth.register);
+authRouter.post('/login', authLimiter, validate({ body: loginBody }), auth.login);
+authRouter.get('/me', requireAuth, auth.me);
+</script>
+
+<h2 data-short="app.js">Putting it together in app.js</h2>
+<script type="text/plain" class="code" data-file="src/app.js">
+import express from 'express';
+import helmet from 'helmet';
+import cors from 'cors';
+import { config } from './config.js';
+import { db } from './db/database.js';
+import { requestId } from './middleware/requestId.js';
+import { logger } from './middleware/logger.js';
+import { apiLimiter } from './middleware/rateLimits.js';
+import { notFound } from './middleware/notFound.js';
+import { errorHandler } from './middleware/errorHandler.js';
+import { authRouter } from './routes/auth.routes.js';
+import { usersRouter } from './routes/users.routes.js';
+import { booksRouter } from './routes/books.routes.js';
+
+export const app = express();
+
+// TRUST PROXY: in production, requests usually pass through a load balancer
+// first, so the connection comes from the proxy, not the user. The real client
+// address is in the X-Forwarded-For header. This tells Express how many proxy
+// hops to trust when working out req.ip, which the rate limiter relies on.
+// Locally it's 0: trust nothing.
+app.set('trust proxy', config.trustProxy);
+
+app.use(requestId);
+app.use(logger);
+
+// helmet() sets a dozen protective response headers, for example
+// X-Content-Type-Options: nosniff and Strict-Transport-Security, and removes
+// X-Powered-By, so you stop advertising "Express" to attackers.
+app.use(helmet());
+
+// Only the origins listed in .env get CORS permission headers.
+app.use(cors({ origin: config.corsOrigins }));
+
+// A body size limit: a book is tiny, so refuse anything over 20 KB.
+// Bigger bodies get a 413 from our error handler (lesson 6).
+app.use(express.json({ limit: '20kb' }));
+
+// A health check that tells the truth: "ok" only if the database answers.
+// Load balancers stop sending traffic to an instance that returns 503.
+// It sits above the rate limiter, so monitors are never throttled.
+app.get('/health', (req, res) => {
+  try {
+    db.prepare('SELECT 1').get();
+    res.json({ status: 'ok', uptimeSeconds: Math.round(process.uptime()) });
+  } catch {
+    res.status(503).json({ status: 'unavailable' });
+  }
+});
+
+app.use('/api', apiLimiter); // every /api route counts towards the general limit
+app.use('/api/auth', authRouter);
+app.use('/api/users', usersRouter);
+app.use('/api/books', booksRouter);
+
+app.use(notFound);
+app.use(errorHandler);
+</script>
+
+<h2 data-short="Shutdown">Graceful shutdown</h2>
+<p>When you deploy a new version, the platform tells the old process to stop with a <code>SIGTERM</code> signal. If the process just dies, requests in progress are cut off mid-response. A graceful shutdown stops accepting new connections, finishes the requests already running, closes the database, and then exits.</p>
+<script type="text/plain" class="code" data-file="src/server.js">
+import { app } from './app.js';
+import { config } from './config.js';
+import { db } from './db/database.js';
+
+// Keep the server object: we need it to close the server later.
+const server = app.listen(config.port, (error) => {
+  if (error) throw error;
+  console.log(`Bookshelf API (${config.env}) on http://localhost:${config.port}`);
+});
+
+let shuttingDown = false;
+
+function shutdown(signal) {
+  if (shuttingDown) return;      // pressing Ctrl+C twice shouldn't run this twice
+  shuttingDown = true;
+  console.log(`${signal} received: finishing in-flight requests...`);
+
+  // close() stops accepting NEW connections and calls back once every open
+  // request has finished. Idle keep-alive connections are closed right away.
+  server.close(() => {
+    db.close();                  // flush and release the database file
+    console.log('Shut down cleanly.');
+    process.exit(0);
+  });
+
+  // Safety net: if a request hangs, don't wait forever. unref() means this
+  // timer alone won't keep the process alive.
+  setTimeout(() => {
+    console.error('Still busy after 10 s, forcing exit.');
+    process.exit(1);
+  }, 10_000).unref();
+}
+
+process.on('SIGTERM', () => shutdown('SIGTERM')); // sent by hosts, Docker and Kubernetes when stopping you
+process.on('SIGINT', () => shutdown('SIGINT'));   // sent by Ctrl+C in your terminal
+</script>
+
+<h2 data-short="Run it">Run it</h2>
+<div class="tabs">
+<script type="text/plain" class="code" data-lang="ps" data-tab="PowerShell">
+# Pages and sorting: newest first, three per page, then the second page
+Invoke-RestMethod "http://localhost:3000/api/books?pageSize=3&sort=-year" | ConvertTo-Json -Depth 5
+Invoke-RestMethod "http://localhost:3000/api/books?page=2&pageSize=3&sort=-year" | ConvertTo-Json -Depth 5
+
+# Rejected input: a field that isn't sortable, and a page size that's too big
+Invoke-RestMethod "http://localhost:3000/api/books?sort=password_hash" -SkipHttpErrorCheck | ConvertTo-Json -Depth 5
+Invoke-RestMethod "http://localhost:3000/api/books?pageSize=5000" -SkipHttpErrorCheck | ConvertTo-Json -Depth 5
+
+# Headers: helmet's security headers, rate-limit budget, and no X-Powered-By
+curl.exe -i http://localhost:3000/api/books/1
+
+# CORS: an allowed origin gets Access-Control-Allow-Origin; another one doesn't
+curl.exe -i -H "Origin: http://localhost:5173" http://localhost:3000/api/books/1
+curl.exe -i -H "Origin: https://evil.example" http://localhost:3000/api/books/1
+
+# The honest health check
+Invoke-RestMethod http://localhost:3000/health
+</script>
+<script type="text/plain" class="code" data-lang="sh" data-tab="curl">
+# Pages and sorting: newest first, three per page, then the second page
+curl "http://localhost:3000/api/books?pageSize=3&sort=-year"
+curl "http://localhost:3000/api/books?page=2&pageSize=3&sort=-year"
+
+# Rejected input: a field that isn't sortable, and a page size that's too big
+curl "http://localhost:3000/api/books?sort=password_hash"
+curl "http://localhost:3000/api/books?pageSize=5000"
+
+# Headers: helmet's security headers, rate-limit budget, and no X-Powered-By
+curl -i http://localhost:3000/api/books/1
+
+# CORS: an allowed origin gets Access-Control-Allow-Origin; another one doesn't
+curl -i -H "Origin: http://localhost:5173" http://localhost:3000/api/books/1
+curl -i -H "Origin: https://evil.example" http://localhost:3000/api/books/1
+
+# The honest health check
+curl http://localhost:3000/health
+</script>
+</div>
+<p>In the headers you'll now see lines like <code>RateLimit: "300-in-15min"; r=297; t=840</code> (297 requests left, window resets in 840 seconds), <code>Strict-Transport-Security</code> and <code>X-Content-Type-Options: nosniff</code>. The second CORS request still gets its data, because curl isn't a browser. But without <code>Access-Control-Allow-Origin</code>, a browser would refuse to hand that response to the page's JavaScript.</p>
+<p>Now try the login limiter: send a wrong password 11 times in a row. The 11th answer is <code>429</code> with a <code>Retry-After</code> header. Then stop the server with <kbd>Ctrl</kbd>+<kbd>C</kbd> and watch the shutdown messages.</p>
+
+<h2 data-short="Versioning">Versioning: changing an API without breaking clients</h2>
+<p>Once other people's apps depend on your API, you can't freely rename fields or change response shapes. The rules of thumb:</p>
+<ul>
+  <li><strong>Additive changes are safe</strong>: new endpoints, new optional fields in responses, new optional query parameters. That's how this lesson added pagination without breaking anyone.</li>
+  <li><strong>Breaking changes need a new version</strong>: removing or renaming fields, changing types or meanings, making optional input required.</li>
+  <li>The most common scheme puts the version in the URL. Both versions run side by side while clients migrate:</li>
+</ul>
+<script type="text/plain" class="code" data-title="URL versioning (an example, not part of the bookshelf)">
+app.use('/api/v1/books', booksRouterV1);   // the old shape, kept alive
+app.use('/api/v2/books', booksRouterV2);   // the new shape
+// Announce a retirement date for v1, and remove it only after clients have moved.
+</script>
+
+<section class="scenario" id="scenario">
+  <span class="badge">Scenario</span>
+  <h2 data-short="Scenario">The mobile team's wishlist</h2>
+  <p class="story">The bookshelf is getting a mobile app. Its team sent you four requests: an infinite-scroll feed of newly added books, smaller responses for slow connections, protection against a script that spammed hundreds of books from one account, and caching so the app doesn't re-download books that haven't changed.</p>
+  <h3>Requirements</h3>
+  <ul class="reqs">
+    <li><strong>Feed with cursor pagination:</strong> <code>GET /api/books/feed?limit=5&amp;after=…</code> returns the newest books first as <code>{ data, nextCursor }</code>. The cursor is an opaque string; clients just pass back what they got. <code>nextCursor</code> is <code>null</code> on the last page. <code>limit</code> is 1–50 (default 10). A malformed cursor gives <code>400</code>. Books added while someone scrolls must not cause duplicates.</li>
+    <li><strong>Sparse fields:</strong> <code>GET /api/books?fields=id,title</code> returns only those fields in each item. Allowed: <code>id</code>, <code>title</code>, <code>author</code>, <code>year</code>, <code>genre</code>. Anything else gives <code>400</code>.</li>
+    <li><strong>Per-user write limit:</strong> each logged-in user can create at most 20 books per hour, counted per <em>user</em> (not per IP), and only for <code>POST /api/books</code>.</li>
+    <li><strong>Caching:</strong> <code>GET /api/books/:id</code> sends <code>Cache-Control: public, max-age=60</code>. Show that a repeat request with the <code>ETag</code> value in <code>If-None-Match</code> gets <code>304 Not Modified</code> with no body.</li>
+  </ul>
+  <details><summary>Hint 1: what goes in a cursor?</summary><div class="body"><p>The sort key of the last item you returned: its <code>createdAt</code> and its <code>id</code> as a tiebreaker. Encode them so clients treat the cursor as opaque: <code>Buffer.from(`${createdAt}|${id}`).toString('base64url')</code>. The next query asks for rows "older than" that point: <code>WHERE created_at &lt; ? OR (created_at = ? AND id &lt; ?)</code>.</p></div></details>
+  <details><summary>Hint 2: knowing whether there's a next page</summary><div class="body"><p>Ask the database for <code>limit + 1</code> rows. If you got more than <code>limit</code>, there's another page: drop the extra row and build <code>nextCursor</code> from the last row you kept.</p></div></details>
+  <details><summary>Hint 3: a per-user limiter</summary><div class="body"><p><code>rateLimit({ windowMs: 60 * 60 * 1000, limit: 20, keyGenerator: (req) =&gt; `user:${req.user.id}` })</code>, placed <em>after</em> <code>requireAuth</code> in the route so <code>req.user</code> exists.</p></div></details>
+  <details><summary>Hint 4: 304 for free</summary><div class="body"><p>Express already adds an <code>ETag</code> to every <code>res.json()</code> response and answers <code>304</code> by itself when <code>If-None-Match</code> matches. You only need to set <code>Cache-Control</code>. Try it with <code>curl -i -H 'If-None-Match: W/"…"' …</code> using the ETag from a first request.</p></div></details>
+  <details class="solution"><summary>Show a reference solution</summary><div class="body">
+  <p>Add these schemas to <code>books.schema.js</code>, and add <code>fields</code> to <code>listBooksQuery</code>:</p>
+<script type="text/plain" class="code" data-title="src/schemas/books.schema.js (additions)">
+export const FIELD_NAMES = ['id', 'title', 'author', 'year', 'genre'];
+
+// Inside listBooksQuery's z.object({ ... }), add:
+//   fields: fieldsParam,
+export const fieldsParam = z
+  .string()
+  .refine((v) => v.split(',').every((f) => FIELD_NAMES.includes(f)), `fields can only use: ${FIELD_NAMES.join(', ')}`)
+  .transform((v) => v.split(','))
+  .optional();
+
+// Decode "base64url(createdAt|id)" back into its parts; anything malformed is a 400.
+const cursor = z.string().transform((value, ctx) => {
+  const [createdAt, id] = Buffer.from(value, 'base64url').toString('utf8').split('|');
+  if (!createdAt || !Number.isInteger(Number(id)) || Number.isNaN(Date.parse(createdAt))) {
+    ctx.issues.push({ code: 'custom', message: 'Invalid cursor', input: value });
+    return z.NEVER;
+  }
+  return { createdAt, id: Number(id) };
+});
+
+export const feedQuery = z.object({
+  limit: z.coerce.number().int().min(1).max(50).default(10),
+  after: cursor.optional(),
+});
+</script>
+<script type="text/plain" class="code" data-title="src/services/books.service.js (add this function)">
+// Newest first. Fetch one extra row to find out whether another page exists.
+export function feed({ limit, after }) {
+  const rows = after
+    ? db.prepare(`
+        SELECT * FROM books
+        WHERE created_at < ? OR (created_at = ? AND id < ?)
+        ORDER BY created_at DESC, id DESC
+        LIMIT ?`).all(after.createdAt, after.createdAt, after.id, limit + 1)
+    : db.prepare('SELECT * FROM books ORDER BY created_at DESC, id DESC LIMIT ?').all(limit + 1);
+
+  const hasMore = rows.length > limit;
+  const page = rows.slice(0, limit).map(toBook);
+  const last = page.at(-1);
+  const nextCursor = hasMore ? Buffer.from(`${last.createdAt}|${last.id}`).toString('base64url') : null;
+  return { data: page, nextCursor };
+}
+</script>
+<script type="text/plain" class="code" data-title="src/controllers/books.controller.js (changes)">
+// Keep only the requested fields of an object.
+const pick = (obj, fields) => Object.fromEntries(fields.map((f) => [f, obj[f]]));
+
+export function list(req, res) {
+  const query = req.validated.query;
+  const { items, total } = booksService.list(query);
+  const totalPages = Math.ceil(total / query.pageSize);
+  res.json({
+    count: items.length,
+    data: query.fields ? items.map((b) => pick(b, query.fields)) : items,
+    meta: { page: query.page, pageSize: query.pageSize, total, totalPages },
+    links: pageLinks(req, query.page, totalPages),
+  });
+}
+
+export function feed(req, res) {
+  res.json(booksService.feed(req.validated.query));
+}
+
+export function getOne(req, res) {
+  const { id } = req.validated.params;
+  const book = booksService.getById(id);
+  if (!book) throw new HttpError(404, `No book with id ${id}`);
+  res.set('Cache-Control', 'public, max-age=60');
+  res.json(book); // Express adds the ETag and handles If-None-Match -> 304
+}
+</script>
+<script type="text/plain" class="code" data-title="src/routes/books.routes.js (changes)">
+import { rateLimit } from 'express-rate-limit';
+import { HttpError } from '../utils/httpError.js';
+import { config } from '../config.js';
+import { feedQuery } from '../schemas/books.schema.js';
+
+const createLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  limit: 20,
+  keyGenerator: (req) => `user:${req.user.id}`,   // per account, not per IP
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  skip: () => config.env === 'test',
+  handler: (req, res, next) => next(new HttpError(429, 'You can add at most 20 books per hour')),
+});
+
+// /feed must come BEFORE /:id, or "feed" would be treated as an id (lesson 2).
+booksRouter.get('/feed', validate({ query: feedQuery }), books.feed);
+
+// The POST route gains the limiter, after requireAuth so req.user exists:
+booksRouter.post('/', requireAuth, createLimiter, validate({ body: createBookBody }), books.create);
+</script>
+  <p><strong>Why cursors don't duplicate:</strong> the cursor says "older than this exact book", not "skip the first 10 rows". A new book has a newer <code>created_at</code>, so it can never fall into an older page.</p>
+  </div></details>
+</section>
+
+<h2 data-short="Check yourself">Check yourself</h2>
+<details><summary>Why must pageSize have a maximum?</summary><div class="body"><p>Without one, <code>?pageSize=10000000</code> makes the server load and send everything, which brings back the exact problem pagination solves. It's also an easy way to overload your server on purpose.</p></div></details>
+<details><summary>Why can't the sort field go into the SQL as a ? placeholder, and what makes it safe instead?</summary><div class="body"><p>Placeholders can only stand for <em>values</em>, not column names or keywords. Safety comes from the whitelist: Zod only accepts listed field names, and <code>SORT_COLUMNS</code> maps them to column names written in your code.</p></div></details>
+<details><summary>You set CORS to allow only your website. Does that stop someone using curl to call your API?</summary><div class="body"><p>No. CORS is enforced by browsers only. Authentication, authorization and rate limits protect the API itself.</p></div></details>
+<details><summary>Why does the login limiter use skipSuccessfulRequests?</summary><div class="body"><p>So only failed attempts count. Real users who type their password correctly are never locked out, while a bot guessing passwords runs into the limit after 10 failures.</p></div></details>
+
+<nav id="lesson-foot" aria-label="Lesson navigation"></nav>
+</article>
+</main>
+</div>
+<script src="assets/app.js"></script>
+</body>
+</html>

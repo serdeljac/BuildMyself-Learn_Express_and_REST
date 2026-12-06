@@ -1,0 +1,965 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>8 · Authentication and authorization</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=JetBrains+Mono:wght@400;600&family=Outfit:wght@600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<header id="topbar"></header>
+<div class="shell">
+<nav class="sidebar" id="sidebar" aria-label="Lessons"></nav>
+<main>
+<article class="content">
+
+<header class="lesson-head">
+  <div class="kicker">Lesson 8 · about 70 minutes</div>
+  <h1>Authentication and authorization</h1>
+  <p class="lede">The shared API key was a placeholder. Real APIs have users who sign up, log in and only change what they're allowed to. This lesson adds accounts with properly hashed passwords, JSON Web Tokens, and two levels of permission: owners and admins.</p>
+  <div class="learn">
+    <h4>You will learn</h4>
+    <ul><li>The difference between authentication and authorization</li><li>Why and how to hash passwords (scrypt, salts, timing)</li><li>What a JWT is, what's inside it, and what it can't do</li></ul>
+    <ul><li>A <code>requireAuth</code> middleware that sets <code>req.user</code></li><li>Ownership rules and role checks</li><li>Evolving the schema with a second migration</li></ul>
+  </div>
+</header>
+<ul class="toc" id="toc"></ul>
+
+<h2 data-short="Two questions">Two different questions</h2>
+<div class="scroll"><table class="tbl">
+  <tr><th></th><th>Authentication</th><th>Authorization</th></tr>
+  <tr><td>Question</td><td>Who are you?</td><td>Are you allowed to do <em>this</em>?</td></tr>
+  <tr><td>Answered by</td><td>Password at login, then a token on every request</td><td>Rules in your code: owner, role, plan…</td></tr>
+  <tr><td>Failure status</td><td><code>401 Unauthorized</code> (misleadingly named: it means "unauthenticated")</td><td><code>403 Forbidden</code></td></tr>
+  <tr><td>In this lesson</td><td><code>requireAuth</code> middleware</td><td>"Only the person who added a book, or an admin, may change it"</td></tr>
+</table></div>
+
+<h3>How logging in works with tokens</h3>
+<ol>
+  <li>The client sends email and password to <code>POST /api/auth/login</code>, once.</li>
+  <li>The server checks the password against the stored <em>hash</em> and, if it's right, returns a <strong>token</strong>: a signed string that says "this is user 7, valid for 1 hour".</li>
+  <li>On every later request the client sends <code>Authorization: Bearer &lt;token&gt;</code>.</li>
+  <li><code>requireAuth</code> checks the signature. A valid signature proves the server issued that token, so no password is needed again until it expires.</li>
+</ol>
+<div class="note"><b>Tokens or sessions?</b><p>The other common approach is a <em>session</em>: the server stores "session abc123 = user 7" and the browser holds the id in a cookie. Sessions are a great fit for websites. Tokens suit APIs used by mobile apps, other servers and command-line tools, which is why this course uses them. Both are legitimate choices.</p></div>
+
+<h2 data-short="Passwords">Storing passwords: never the password itself</h2>
+<p>If your database leaks, and you should assume one day it might, the attacker must not get usable passwords. People reuse passwords across sites, so a leak from your bookshelf could unlock someone's email account. The rule:</p>
+<ul>
+  <li>Store a <strong>hash</strong>: the output of a one-way function. You can check "does this password produce this hash?" but you can't reverse a hash back into the password.</li>
+  <li>Use a <strong>slow</strong> hash designed for passwords (scrypt, bcrypt or Argon2), never a fast one like SHA-256. Slowness barely matters for one login, but it makes guessing billions of passwords impractical.</li>
+  <li>Add a random <strong>salt</strong> per user, so two users with the same password get different hashes and precomputed tables are useless.</li>
+</ul>
+<p>Node's built-in <code>crypto</code> module includes scrypt, so no extra package is needed for hashing. Continue in <code>bookshelf-api</code>, and install the one package this lesson needs:</p>
+<div class="tabs">
+<script type="text/plain" class="code" data-lang="ps" data-tab="PowerShell">
+npm install jsonwebtoken
+New-Item -ItemType Directory -Force scripts
+
+# Generate a strong random secret for signing tokens; paste it into .env
+node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
+</script>
+<script type="text/plain" class="code" data-lang="sh" data-tab="curl">
+npm install jsonwebtoken
+mkdir -p scripts
+
+# Generate a strong random secret for signing tokens; paste it into .env
+node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
+</script>
+</div>
+
+<script type="text/plain" class="code" data-file="src/utils/password.js">
+// ------------------------------------------------------------
+// src/utils/password.js — hashing and checking passwords with scrypt.
+// ------------------------------------------------------------
+import { scrypt, randomBytes, timingSafeEqual } from 'node:crypto';
+import { promisify } from 'node:util';
+
+// scrypt uses an old-style callback API. promisify() wraps it so we can await it.
+const scryptAsync = promisify(scrypt);
+const KEY_LENGTH = 64; // bytes of hash output
+
+// Returns a string like "3f9a…(salt)…:8c1e…(hash)…" to store in the database.
+export async function hashPassword(password) {
+  // 16 random bytes, different for every user, even with identical passwords.
+  const salt = randomBytes(16).toString('hex');
+  // scrypt is deliberately slow and memory-hungry (tens of milliseconds),
+  // which makes brute-force guessing very expensive for an attacker.
+  const hash = await scryptAsync(password, salt, KEY_LENGTH);
+  // Store the salt WITH the hash: we need the same salt to check later.
+  return `${salt}:${hash.toString('hex')}`;
+}
+
+// True if `password` matches a stored "salt:hash" string.
+export async function verifyPassword(password, stored) {
+  const [salt, hashHex] = stored.split(':');
+  const expected = Buffer.from(hashHex, 'hex');
+  const actual = await scryptAsync(password, salt, expected.length);
+
+  // timingSafeEqual compares ALL bytes every time. A normal === stops at the
+  // first difference, and an attacker measuring response times could use that
+  // to learn how much of a guess was right.
+  return timingSafeEqual(actual, expected);
+}
+</script>
+
+<h2 data-short="JWT">JSON Web Tokens</h2>
+<p>A JWT looks like <code>eyJhbGciOi….eyJzdWIiOi….Sfl5Kx…</code>: three base64url parts joined by dots.</p>
+<ul class="lines">
+  <li><code>header</code><span>Which algorithm signed it, e.g. <code>{"alg":"HS256","typ":"JWT"}</code>.</span></li>
+  <li><code>payload</code><span>The <em>claims</em>: <code>{"sub":"7","iat":1764840000,"exp":1764843600}</code>. <code>sub</code> (subject) is the user id, <code>iat</code> is issued-at, and <code>exp</code> is expiry, both in seconds since 1970.</span></li>
+  <li><code>signature</code><span>A keyed hash of the first two parts using your <code>JWT_SECRET</code>. Change one character of the payload and the signature no longer matches.</span></li>
+</ul>
+<div class="warn"><b>A JWT is signed, not encrypted</b><p>Anyone holding a token can read its payload; it's only base64. Never put secrets or personal data in it. The signature only guarantees that <em>your server</em> issued it and nobody changed it. And keep <code>JWT_SECRET</code> secret: whoever has it can mint tokens for any user.</p></div>
+
+<script type="text/plain" class="code" data-file="src/utils/tokens.js">
+// ------------------------------------------------------------
+// src/utils/tokens.js — create and check JWTs.
+// ------------------------------------------------------------
+import jwt from 'jsonwebtoken';
+import { config } from '../config.js';
+
+export function signToken(user) {
+  // Empty payload {} plus standard claims set via options:
+  //   subject   -> "sub": who this token is about (must be a string)
+  //   expiresIn -> "exp": e.g. '1h', '15m', '7d'
+  // Keep tokens small and free of personal data: they're readable by anyone.
+  return jwt.sign({}, config.jwtSecret, {
+    subject: String(user.id),
+    expiresIn: config.jwtExpiresIn,
+    algorithm: 'HS256',
+  });
+}
+
+// Returns the payload if the token is valid. THROWS if it's malformed,
+// tampered with, signed with another secret, or expired.
+export function verifyToken(token) {
+  // Pinning `algorithms` stops an attacker from choosing a weaker one.
+  return jwt.verify(token, config.jwtSecret, { algorithms: ['HS256'] });
+}
+</script>
+
+<h2 data-short="Config & schema">Configuration and the second migration</h2>
+<p>The API key is gone; the JWT settings replace it. Paste the secret you generated into <code>.env</code>:</p>
+<script type="text/plain" class="code" data-lang="env" data-file=".env">
+PORT=3000
+DB_FILE=data/bookshelf.db
+# Paste the output of the randomBytes command here. At least 32 characters.
+JWT_SECRET=replace-me-with-the-64-character-hex-string-you-generated
+# How long a login lasts before the user must log in again.
+JWT_EXPIRES_IN=1h
+</script>
+<script type="text/plain" class="code" data-lang="env" data-file=".env.example">
+PORT=3000
+DB_FILE=data/bookshelf.db
+JWT_SECRET=generate-with-node-crypto-randomBytes-32-hex
+JWT_EXPIRES_IN=1h
+</script>
+<script type="text/plain" class="code" data-file="src/config.js">
+function required(name) {
+  const value = process.env[name];
+  if (!value) {
+    throw new Error(`Missing environment variable ${name}. Copy .env.example to .env and fill it in.`);
+  }
+  return value;
+}
+
+const jwtSecret = required('JWT_SECRET');
+// A short secret can be guessed by brute force. Refuse to start with one.
+if (jwtSecret.length < 32) {
+  throw new Error('JWT_SECRET must be at least 32 characters. Generate one with crypto.randomBytes(32).');
+}
+
+export const config = {
+  env: process.env.NODE_ENV ?? 'development',
+  port: Number(process.env.PORT ?? 3000),
+  dbFile: process.env.DB_FILE ?? 'data/bookshelf.db',
+  jwtSecret,
+  jwtExpiresIn: process.env.JWT_EXPIRES_IN ?? '1h',
+};
+</script>
+
+<p>Now the schema change. Following lesson 7's rule, you <strong>append</strong> migration 2 and never edit migration 1. Your existing database keeps its books; on the next start only the new migration runs.</p>
+<script type="text/plain" class="code" data-file="src/db/migrations.js">
+export const migrations = [
+  // ---- 1: the books table (lesson 7, unchanged) ----
+  `
+  CREATE TABLE books (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    title       TEXT    NOT NULL,
+    author      TEXT    NOT NULL,
+    year        INTEGER,
+    genre       TEXT,
+    created_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    UNIQUE (title, author)
+  );
+  CREATE INDEX books_genre_idx ON books (genre);
+  `,
+
+  // ---- 2: users, and who added each book ----
+  `
+  CREATE TABLE users (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    -- COLLATE NOCASE: "Ana@x.com" and "ana@x.com" count as the same email.
+    email          TEXT    NOT NULL UNIQUE COLLATE NOCASE,
+    name           TEXT    NOT NULL,
+    password_hash  TEXT    NOT NULL,
+    -- CHECK makes the database itself reject any role but these two.
+    role           TEXT    NOT NULL DEFAULT 'member' CHECK (role IN ('member', 'admin')),
+    created_at     TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+  );
+
+  -- Existing books get NULL here: nobody owns them, so only admins can edit them.
+  -- ON DELETE SET NULL: if a user is deleted, their books stay but lose their owner.
+  ALTER TABLE books ADD COLUMN created_by INTEGER REFERENCES users(id) ON DELETE SET NULL;
+  `,
+];
+</script>
+<div class="note"><b>If you did the reviews scenario in this folder</b><p>Keep your reviews migration where it is and add the users migration <em>after</em> it, as number 3. Order only matters in that new entries go at the end.</p></div>
+
+<h2 data-short="Users">Users: schema, service, controllers</h2>
+<script type="text/plain" class="code" data-file="src/schemas/auth.schema.js">
+import { z } from 'zod';
+
+// Trim and lowercase FIRST, then check the format: .pipe() passes the
+// transformed value on to the email validator.
+const email = z.string().trim().toLowerCase().pipe(z.email('must be a valid email address'));
+
+export const registerBody = z.object({
+  email,
+  name: z.string().trim().min(1).max(80),
+  // Long passphrases are good passwords. The max only stops absurd 1 MB "passwords"
+  // from making scrypt work for ages.
+  password: z.string().min(8, 'password must be at least 8 characters').max(200),
+});
+
+export const loginBody = z.object({
+  email,
+  password: z.string().min(1, 'password is required'),
+});
+</script>
+
+<script type="text/plain" class="code" data-file="src/services/users.service.js">
+// ------------------------------------------------------------
+// src/services/users.service.js
+// ------------------------------------------------------------
+import { db } from '../db/database.js';
+import { HttpError } from '../utils/httpError.js';
+import { hashPassword, verifyPassword } from '../utils/password.js';
+
+// The ONLY way user rows leave this file. password_hash is deliberately
+// missing, so it can never end up in an API response by accident.
+function toUser(row) {
+  if (!row) return null;
+  return { id: row.id, email: row.email, name: row.name, role: row.role, createdAt: row.created_at };
+}
+
+const statements = {
+  getById: db.prepare('SELECT * FROM users WHERE id = ?'),
+  getByEmail: db.prepare('SELECT * FROM users WHERE email = ?'),
+  insert: db.prepare('INSERT INTO users (email, name, password_hash) VALUES (?, ?, ?)'),
+  list: db.prepare('SELECT * FROM users ORDER BY id'),
+};
+
+// A hash of a throwaway password, computed once at startup.
+// "await" at the top level of a module is allowed in ES modules.
+const dummyHash = await hashPassword('used-only-to-equalise-timing');
+
+export async function register({ email, name, password }) {
+  const passwordHash = await hashPassword(password);
+  try {
+    const { lastInsertRowid } = statements.insert.run(email, name, passwordHash);
+    return getById(Number(lastInsertRowid));
+  } catch (err) {
+    if (err.code === 'ERR_SQLITE_ERROR' && err.errcode === 2067) {
+      throw new HttpError(409, 'An account with this email already exists');
+    }
+    throw err;
+  }
+}
+
+// Returns the user if email + password are right, otherwise null.
+export async function authenticate(email, password) {
+  const row = statements.getByEmail.get(email);
+
+  if (!row) {
+    // No such user. We STILL run a password check against the dummy hash, so
+    // this answer takes as long as "wrong password". Otherwise an attacker
+    // could time responses to discover which emails have accounts.
+    await verifyPassword(password, dummyHash);
+    return null;
+  }
+
+  const ok = await verifyPassword(password, row.password_hash);
+  return ok ? toUser(row) : null;
+}
+
+export function getById(id) {
+  return toUser(statements.getById.get(id));
+}
+
+export function list() {
+  return statements.list.all().map(toUser);
+}
+</script>
+
+<script type="text/plain" class="code" data-file="src/controllers/auth.controller.js">
+import * as usersService from '../services/users.service.js';
+import { signToken } from '../utils/tokens.js';
+import { HttpError } from '../utils/httpError.js';
+
+// POST /api/auth/register: create an account and log straight in.
+// `async` because hashing is async. Express 5 forwards any rejection
+// to the error handler (lesson 6), so no try/catch is needed here.
+export async function register(req, res) {
+  const user = await usersService.register(req.validated.body);
+  res.status(201).json({ user, token: signToken(user) });
+}
+
+// POST /api/auth/login
+export async function login(req, res) {
+  const { email, password } = req.validated.body;
+  const user = await usersService.authenticate(email, password);
+
+  // ONE message for "no such email" and "wrong password": telling them
+  // apart would confirm to an attacker which emails are registered.
+  if (!user) throw new HttpError(401, 'Wrong email or password');
+
+  res.json({ user, token: signToken(user) });
+}
+
+// GET /api/auth/me: "who am I?" requireAuth has already set req.user.
+export function me(req, res) {
+  res.json({ user: req.user });
+}
+</script>
+
+<script type="text/plain" class="code" data-file="src/controllers/users.controller.js">
+import * as usersService from '../services/users.service.js';
+
+// GET /api/users (admins only, see users.routes.js)
+export function list(req, res) {
+  const data = usersService.list();
+  res.json({ count: data.length, data });
+}
+</script>
+
+<h2 data-short="requireAuth">The middleware: requireAuth and requireRole</h2>
+<script type="text/plain" class="code" data-file="src/middleware/auth.js">
+// ------------------------------------------------------------
+// src/middleware/auth.js
+// requireAuth: "who are you?"   -> sets req.user, or 401
+// requireRole: "may you do it?" -> checks req.user.role, or 403
+// ------------------------------------------------------------
+import { verifyToken } from '../utils/tokens.js';
+import * as usersService from '../services/users.service.js';
+import { HttpError } from '../utils/httpError.js';
+
+export function requireAuth(req, res, next) {
+  // Expected header:  Authorization: Bearer eyJhbGciOi...
+  const header = req.get('Authorization') ?? '';
+  const [scheme, token] = header.split(' ');
+
+  // The standard header telling clients which kind of credentials to send.
+  // It stays on the response even though we throw below.
+  res.set('WWW-Authenticate', 'Bearer');
+
+  if (scheme !== 'Bearer' || !token) {
+    throw new HttpError(401, 'Log in first, then send the header: Authorization: Bearer <token>');
+  }
+
+  let payload;
+  try {
+    payload = verifyToken(token);
+  } catch (err) {
+    // jsonwebtoken names its errors, so we can give a precise message.
+    const message = err.name === 'TokenExpiredError' ? 'Your login has expired. Please log in again.' : 'Invalid token';
+    throw new HttpError(401, message);
+  }
+
+  // Load the CURRENT user from the database instead of trusting old data in
+  // the token. A deleted account is locked out at once, and a role change
+  // takes effect on the next request rather than when the token expires.
+  const user = usersService.getById(Number(payload.sub));
+  if (!user) throw new HttpError(401, 'This account no longer exists');
+
+  req.user = user; // everything after this middleware can use req.user
+  next();
+}
+
+// A factory (lesson 4): requireRole('admin') returns a middleware.
+// Always use it AFTER requireAuth, which provides req.user.
+export function requireRole(...roles) {
+  return (req, res, next) => {
+    if (!roles.includes(req.user?.role)) {
+      throw new HttpError(403, `This needs the ${roles.join(' or ')} role`);
+    }
+    next();
+  };
+}
+</script>
+
+<h2 data-short="Routes">Routes: auth, users, and protected books</h2>
+<script type="text/plain" class="code" data-file="src/routes/auth.routes.js">
+import { Router } from 'express';
+import * as auth from '../controllers/auth.controller.js';
+import { validate } from '../middleware/validate.js';
+import { requireAuth } from '../middleware/auth.js';
+import { registerBody, loginBody } from '../schemas/auth.schema.js';
+
+export const authRouter = Router();
+
+authRouter.post('/register', validate({ body: registerBody }), auth.register);
+authRouter.post('/login', validate({ body: loginBody }), auth.login);
+authRouter.get('/me', requireAuth, auth.me);
+</script>
+<script type="text/plain" class="code" data-file="src/routes/users.routes.js">
+import { Router } from 'express';
+import * as users from '../controllers/users.controller.js';
+import { requireAuth, requireRole } from '../middleware/auth.js';
+
+export const usersRouter = Router();
+
+// router.use() with no path applies to EVERY route in this router:
+// a whole section of the API locked down in one line.
+usersRouter.use(requireAuth, requireRole('admin'));
+
+usersRouter.get('/', users.list);
+</script>
+<script type="text/plain" class="code" data-file="src/routes/books.routes.js">
+import { Router } from 'express';
+import * as books from '../controllers/books.controller.js';
+import { requireAuth } from '../middleware/auth.js';
+import { validate } from '../middleware/validate.js';
+import { bookIdParams, createBookBody, updateBookBody, listBooksQuery } from '../schemas/books.schema.js';
+
+export const booksRouter = Router();
+
+// Reading stays public. Writing needs a logged-in user (requireAuth replaces
+// requireApiKey). WHICH user may change WHICH book is decided in the controller,
+// because it depends on the book's data.
+booksRouter.get('/', validate({ query: listBooksQuery }), books.list);
+booksRouter.get('/:id', validate({ params: bookIdParams }), books.getOne);
+booksRouter.post('/', requireAuth, validate({ body: createBookBody }), books.create);
+booksRouter.patch('/:id', requireAuth, validate({ params: bookIdParams, body: updateBookBody }), books.update);
+booksRouter.delete('/:id', requireAuth, validate({ params: bookIdParams }), books.remove);
+</script>
+<p>You can delete <code>src/middleware/requireApiKey.js</code> now; nothing uses it anymore.</p>
+
+<h2 data-short="Ownership">Ownership: who may change a book</h2>
+<p>The service records who created each book:</p>
+<script type="text/plain" class="code" data-file="src/services/books.service.js">
+// ------------------------------------------------------------
+// src/services/books.service.js — changed: books now record their creator.
+// The changes are marked NEW; everything else is as in lesson 7.
+// ------------------------------------------------------------
+import { db } from '../db/database.js';
+import { HttpError } from '../utils/httpError.js';
+
+function toBook(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    title: row.title,
+    author: row.author,
+    year: row.year,
+    genre: row.genre,
+    createdBy: row.created_by,   // NEW: the user id, or null for unowned books
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+const statements = {
+  getById: db.prepare('SELECT * FROM books WHERE id = ?'),
+  // NEW: a fifth column and a fifth placeholder
+  insert: db.prepare('INSERT INTO books (title, author, year, genre, created_by) VALUES (?, ?, ?, ?, ?)'),
+  remove: db.prepare('DELETE FROM books WHERE id = ?'),
+};
+
+const isUniqueViolation = (err) => err.code === 'ERR_SQLITE_ERROR' && err.errcode === 2067;
+
+export function list({ genre, author, minYear, q } = {}) {
+  const conditions = [];
+  const params = [];
+  if (genre) { conditions.push('genre = ?'); params.push(genre); }
+  if (author) { conditions.push('author LIKE ?'); params.push(`%${author}%`); }
+  if (minYear !== undefined) { conditions.push('year >= ?'); params.push(minYear); }
+  if (q) { conditions.push('title LIKE ?'); params.push(`%${q}%`); }
+  const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  return db.prepare(`SELECT * FROM books ${where} ORDER BY id`).all(...params).map(toBook);
+}
+
+export function getById(id) {
+  return toBook(statements.getById.get(id));
+}
+
+// NEW: a second parameter, the id of the user creating the book.
+// The owner comes from the verified token (req.user), NEVER from the body.
+export function create({ title, author, year = null, genre = null }, userId) {
+  try {
+    const result = statements.insert.run(title, author, year, genre, userId);
+    return getById(Number(result.lastInsertRowid));
+  } catch (err) {
+    if (isUniqueViolation(err)) throw new HttpError(409, `"${title}" by ${author} is already on the shelf`);
+    throw err;
+  }
+}
+
+const UPDATABLE_COLUMNS = { title: 'title', author: 'author', year: 'year', genre: 'genre' };
+
+export function update(id, changes) {
+  const assignments = [];
+  const params = [];
+  for (const [field, value] of Object.entries(changes)) {
+    const column = UPDATABLE_COLUMNS[field];
+    if (!column) continue;
+    assignments.push(`${column} = ?`);
+    params.push(value);
+  }
+  if (assignments.length === 0) return getById(id);
+  assignments.push(`updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`);
+
+  try {
+    const result = db.prepare(`UPDATE books SET ${assignments.join(', ')} WHERE id = ?`).run(...params, id);
+    if (result.changes === 0) return null;
+  } catch (err) {
+    if (isUniqueViolation(err)) throw new HttpError(409, 'Another book already has this title and author');
+    throw err;
+  }
+  return getById(id);
+}
+
+export function remove(id) {
+  return statements.remove.run(id).changes > 0;
+}
+</script>
+<p>And the controller enforces the rule. This kind of check can't live in route middleware, because it needs the book itself:</p>
+<script type="text/plain" class="code" data-file="src/controllers/books.controller.js">
+import * as booksService from '../services/books.service.js';
+import { HttpError } from '../utils/httpError.js';
+
+// The authorization RULE, in one small function. Admins may change anything;
+// members only what they added. Unowned (seed) books: admins only.
+function assertCanModify(user, book) {
+  if (user.role === 'admin') return;
+  if (book.createdBy !== null && book.createdBy === user.id) return;
+  throw new HttpError(403, 'Only the person who added this book, or an admin, can change it');
+}
+
+export function list(req, res) {
+  const books = booksService.list(req.validated.query);
+  res.json({ count: books.length, data: books });
+}
+
+export function getOne(req, res) {
+  const { id } = req.validated.params;
+  const book = booksService.getById(id);
+  if (!book) throw new HttpError(404, `No book with id ${id}`);
+  res.json(book);
+}
+
+export function create(req, res) {
+  // req.user was set by requireAuth. The creator is whoever is logged in.
+  const book = booksService.create(req.validated.body, req.user.id);
+  res.status(201).location(`/api/books/${book.id}`).json(book);
+}
+
+export function update(req, res) {
+  const { id } = req.validated.params;
+  const book = booksService.getById(id);
+  if (!book) throw new HttpError(404, `No book with id ${id}`);  // 404 first...
+  assertCanModify(req.user, book);                               // ...then 403
+  res.json(booksService.update(id, req.validated.body));
+}
+
+export function remove(req, res) {
+  const { id } = req.validated.params;
+  const book = booksService.getById(id);
+  if (!book) throw new HttpError(404, `No book with id ${id}`);
+  assertCanModify(req.user, book);
+  booksService.remove(id);
+  res.status(204).end();
+}
+</script>
+
+<h2 data-short="app.js & admin">app.js and making an admin</h2>
+<script type="text/plain" class="code" data-file="src/app.js">
+import express from 'express';
+import { requestId } from './middleware/requestId.js';
+import { logger } from './middleware/logger.js';
+import { notFound } from './middleware/notFound.js';
+import { errorHandler } from './middleware/errorHandler.js';
+import { authRouter } from './routes/auth.routes.js';
+import { usersRouter } from './routes/users.routes.js';
+import { booksRouter } from './routes/books.routes.js';
+
+export const app = express();
+
+app.use(requestId);
+app.use(logger);
+app.use(express.json());
+
+app.get('/health', (req, res) => res.json({ status: 'ok' }));
+app.use('/api/auth', authRouter);
+app.use('/api/users', usersRouter);
+app.use('/api/books', booksRouter);
+
+app.use(notFound);
+app.use(errorHandler);
+</script>
+<p>Nobody can register as an admin through the API, which is on purpose. Promoting someone is an operator's job, done with a small script that talks to the database directly:</p>
+<script type="text/plain" class="code" data-file="scripts/make-admin.js">
+// ------------------------------------------------------------
+// scripts/make-admin.js — promote an existing user to admin.
+// Usage:  npm run make-admin -- ana@example.com
+// (the -- tells npm "pass the rest to the script")
+// ------------------------------------------------------------
+import { db } from '../src/db/database.js';
+
+const email = process.argv[2]?.trim().toLowerCase();
+if (!email) {
+  console.error('Usage: npm run make-admin -- someone@example.com');
+  process.exit(1);
+}
+
+const result = db.prepare("UPDATE users SET role = 'admin' WHERE email = ?").run(email);
+console.log(result.changes === 1 ? `${email} is now an admin.` : `No user with email ${email}.`);
+</script>
+<script type="text/plain" class="code" data-lang="json" data-file="package.json">
+{
+  "name": "bookshelf-api",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "node --watch --env-file-if-exists=.env src/server.js",
+    "start": "node --env-file-if-exists=.env src/server.js",
+    "make-admin": "node --env-file-if-exists=.env scripts/make-admin.js"
+  },
+  "dependencies": {
+    "express": "^5.3.0",
+    "jsonwebtoken": "^9.0.3",
+    "zod": "^4.6.7"
+  }
+}
+</script>
+
+<h2 data-short="Run it">Run it: two users, one book</h2>
+<p>This walkthrough creates Ana and Ben. Ana adds a book, Ben tries to delete it and fails, then Ana becomes an admin.</p>
+<div class="tabs">
+<script type="text/plain" class="code" data-lang="ps" data-tab="PowerShell">
+$api = 'http://localhost:3000/api'
+
+# 1. Register two users. Each response contains a token; keep them in variables.
+$ana = Invoke-RestMethod "$api/auth/register" -Method Post -ContentType 'application/json' `
+  -Body (@{ email = 'ana@example.com'; name = 'Ana'; password = 'correct horse battery' } | ConvertTo-Json)
+$ben = Invoke-RestMethod "$api/auth/register" -Method Post -ContentType 'application/json' `
+  -Body (@{ email = 'ben@example.com'; name = 'Ben'; password = 'staple gun parade' } | ConvertTo-Json)
+$anaAuth = @{ Authorization = "Bearer $($ana.token)" }
+$benAuth = @{ Authorization = "Bearer $($ben.token)" }
+
+# 2. Who am I? Then try without a token (401).
+Invoke-RestMethod "$api/auth/me" -Headers $anaAuth
+Invoke-RestMethod "$api/auth/me" -SkipHttpErrorCheck
+
+# 3. Ana adds a book. Note createdBy in the response.
+$book = Invoke-RestMethod "$api/books" -Method Post -ContentType 'application/json' -Headers $anaAuth `
+  -Body (@{ title = 'Parable of the Sower'; author = 'Octavia E. Butler'; year = 1993; genre = 'sci-fi' } | ConvertTo-Json)
+$book
+
+# 4. Ben tries to delete Ana's book: 403
+Invoke-RestMethod "$api/books/$($book.id)" -Method Delete -Headers $benAuth -SkipHttpErrorCheck
+
+# 5. A wrong password: 401 with a deliberately vague message
+Invoke-RestMethod "$api/auth/login" -Method Post -ContentType 'application/json' -SkipHttpErrorCheck `
+  -Body (@{ email = 'ana@example.com'; password = 'wrong' } | ConvertTo-Json)
+
+# 6. Peek inside Ana's token: anyone can read the payload (it's not encrypted)
+node -e "console.log(JSON.parse(Buffer.from(process.argv[1].split('.')[1], 'base64url')))" $ana.token
+</script>
+<script type="text/plain" class="code" data-lang="sh" data-tab="curl">
+API=http://localhost:3000/api
+
+# 1. Register two users. node -pe pulls the token out of the JSON response.
+ANA=$(curl -s -X POST $API/auth/register -H "Content-Type: application/json" \
+  -d '{"email":"ana@example.com","name":"Ana","password":"correct horse battery"}' \
+  | node -pe "JSON.parse(require('fs').readFileSync(0)).token")
+BEN=$(curl -s -X POST $API/auth/register -H "Content-Type: application/json" \
+  -d '{"email":"ben@example.com","name":"Ben","password":"staple gun parade"}' \
+  | node -pe "JSON.parse(require('fs').readFileSync(0)).token")
+
+# 2. Who am I? Then try without a token (401).
+curl $API/auth/me -H "Authorization: Bearer $ANA"
+curl -i $API/auth/me
+
+# 3. Ana adds a book. Note the id and createdBy in the response.
+curl -X POST $API/books -H "Authorization: Bearer $ANA" -H "Content-Type: application/json" \
+  -d '{"title":"Parable of the Sower","author":"Octavia E. Butler","year":1993,"genre":"sci-fi"}'
+
+# 4. Ben tries to delete Ana's book: 403 (use the id from step 3)
+curl -i -X DELETE $API/books/8 -H "Authorization: Bearer $BEN"
+
+# 5. A wrong password: 401 with a deliberately vague message
+curl -i -X POST $API/auth/login -H "Content-Type: application/json" \
+  -d '{"email":"ana@example.com","password":"wrong"}'
+
+# 6. Peek inside Ana's token: anyone can read the payload (it's not encrypted)
+node -e "console.log(JSON.parse(Buffer.from(process.argv[1].split('.')[1], 'base64url')))" "$ANA"
+</script>
+</div>
+<p>Step 6 prints something like <code>{ iat: 1764842400, exp: 1764846000, sub: '1' }</code>: no secrets, just the user id and timestamps.</p>
+<p>Now make Ana an admin. In a terminal in the project folder:</p>
+<script type="text/plain" class="code" data-lang="sh" data-title="Terminal">
+npm run make-admin -- ana@example.com
+</script>
+<p>Without logging in again, Ana's existing token can now list all users at <code>GET /api/users</code> and edit the seed books. That works because <code>requireAuth</code> reads her role from the database on every request. Ben's token gets <code>403</code> at <code>/api/users</code>.</p>
+
+<h2 data-short="Line by line">The important ideas, explained</h2>
+<ul class="lines">
+  <li><code>randomBytes(16)</code> salt<span>Same password, different users, different hashes. The salt isn't secret; it's stored right next to the hash.</span></li>
+  <li><code>timingSafeEqual</code> and <code>dummyHash</code><span>Both make the server take the same time whatever the input, so response times leak nothing.</span></li>
+  <li>One message for bad email and bad password<span>"No account with that email" tells attackers which emails to target. (The register endpoint's 409 reveals it too; very sensitive apps send a confirmation email instead.)</span></li>
+  <li><code>subject: String(user.id)</code><span>The token says only <em>who</em>. Everything else about the user is looked up fresh on each request.</span></li>
+  <li><code>req.user</code> set by middleware<span>Routes after <code>requireAuth</code> can trust <code>req.user</code> completely. The client can't fake it: it comes from a verified token and a database lookup.</span></li>
+  <li><code>created_by</code> from <code>req.user.id</code><span>Never accept the owner from the request body, or anyone could create books "owned" by someone else.</span></li>
+  <li>404 before 403<span>Check existence first, then permission. Lesson 8's scenario shows when you'd deliberately answer 404 instead of 403.</span></li>
+</ul>
+<div class="warn"><b>Always HTTPS in production</b><p>Passwords and tokens travel in plain text over HTTP. On your machine that's fine. On the internet, the API must be served over HTTPS, which hosting platforms set up for you.</p></div>
+
+<section class="scenario" id="scenario">
+  <span class="badge">Scenario</span>
+  <h2 data-short="Scenario">Private notes with sharing</h2>
+  <p class="story">A study group wants a notes API: each member writes private notes and can share specific notes with classmates, read-only. Privacy matters. Someone must not even be able to discover that a note they can't see exists. Build it on top of the bookshelf's auth system: same users, same tokens, same middleware.</p>
+  <h3>Requirements</h3>
+  <ul class="reqs">
+    <li>A new migration with a <code>notes</code> table (<code>id</code>, <code>owner_id</code>, <code>title</code>, <code>body</code>, timestamps) and a <code>note_shares</code> table (<code>note_id</code>, <code>user_id</code>, unique together). Both are cleaned up when their note or user is deleted.</li>
+    <li>All note routes require login. <code>GET /api/notes</code> returns the notes you own <em>and</em> those shared with you, each with <code>"access": "owner"</code> or <code>"access": "shared"</code>.</li>
+    <li><code>POST /api/notes</code> creates a note you own. <code>GET /api/notes/:id</code> returns a note you own or that's shared with you.</li>
+    <li><strong>Privacy:</strong> a note you have no access to returns <code>404</code>, exactly like a note that doesn't exist.</li>
+    <li><code>PATCH</code> and <code>DELETE /api/notes/:id</code>: owner only. A user it's shared with gets <code>403</code>, because they can already see the note exists.</li>
+    <li><code>POST /api/notes/:id/shares</code> with <code>{ "email": "…" }</code> (owner only) shares it. Unknown email: <code>404</code>. Sharing with yourself: <code>400</code>. Already shared: <code>409</code>.</li>
+    <li>Admins can list every note via <code>GET /api/admin/notes</code>. Even admins can't edit other people's notes.</li>
+  </ul>
+  <details><summary>Hint 1: one query for "mine or shared with me"</summary><div class="body"><p>Use a <code>LEFT JOIN</code> to the shares table, filtered to the current user, then keep rows where you're the owner or a share row exists: <code>SELECT n.*, CASE WHEN n.owner_id = ? THEN 'owner' ELSE 'shared' END AS access FROM notes n LEFT JOIN note_shares s ON s.note_id = n.id AND s.user_id = ? WHERE n.owner_id = ? OR s.user_id IS NOT NULL</code>.</p></div></details>
+  <details><summary>Hint 2: one access check for every route</summary><div class="body"><p>Write <code>getAccessible(noteId, userId)</code> that returns the note with its <code>access</code>, or <code>null</code>. Every <code>:id</code> route calls it first: <code>null</code> means 404. Then edit and delete also require <code>access === 'owner'</code>, otherwise 403.</p></div></details>
+  <details class="solution"><summary>Show a reference solution</summary><div class="body">
+  <p>Append to <code>migrations.js</code>:</p>
+<script type="text/plain" class="code" data-title="src/db/migrations.js (append to the array)">
+  // ---- 3: notes and sharing ----
+  `
+  CREATE TABLE notes (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    title       TEXT    NOT NULL,
+    body        TEXT    NOT NULL DEFAULT '',
+    created_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+  );
+  CREATE TABLE note_shares (
+    note_id     INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+    user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    PRIMARY KEY (note_id, user_id)
+  );
+  `,
+</script>
+<script type="text/plain" class="code" data-file="src/schemas/notes.schema.js">
+import { z } from 'zod';
+
+export const noteIdParams = z.object({ id: z.coerce.number().int().positive() });
+
+export const createNoteBody = z.object({
+  title: z.string().trim().min(1).max(150),
+  body: z.string().max(20_000).default(''),
+});
+
+export const updateNoteBody = createNoteBody
+  .partial()
+  .refine((c) => Object.keys(c).length > 0, 'Send at least one field to change');
+
+export const shareBody = z.object({
+  email: z.string().trim().toLowerCase().pipe(z.email('must be a valid email address')),
+});
+</script>
+<script type="text/plain" class="code" data-file="src/services/notes.service.js">
+import { db } from '../db/database.js';
+import { HttpError } from '../utils/httpError.js';
+
+const toNote = (row) => row && ({
+  id: row.id,
+  ownerId: row.owner_id,
+  title: row.title,
+  body: row.body,
+  access: row.access,           // 'owner' | 'shared' (absent in the admin list)
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+});
+
+// "Notes this user can see", with their access level. Used by list and getAccessible.
+const ACCESSIBLE = `
+  SELECT n.*, CASE WHEN n.owner_id = :userId THEN 'owner' ELSE 'shared' END AS access
+  FROM notes n
+  LEFT JOIN note_shares s ON s.note_id = n.id AND s.user_id = :userId
+  WHERE (n.owner_id = :userId OR s.user_id IS NOT NULL)
+`;
+// Named parameters (:userId) are bound from an object: one value used three times.
+
+const statements = {
+  listAccessible: db.prepare(`${ACCESSIBLE} ORDER BY n.updated_at DESC, n.id DESC`),
+  getAccessible: db.prepare(`${ACCESSIBLE} AND n.id = :noteId`),
+  listAll: db.prepare('SELECT * FROM notes ORDER BY id'),
+  insert: db.prepare('INSERT INTO notes (owner_id, title, body) VALUES (?, ?, ?)'),
+  remove: db.prepare('DELETE FROM notes WHERE id = ?'),
+  userByEmail: db.prepare('SELECT id FROM users WHERE email = ?'),
+  share: db.prepare('INSERT INTO note_shares (note_id, user_id) VALUES (?, ?)'),
+};
+
+export function listFor(userId) {
+  return statements.listAccessible.all({ userId }).map(toNote);
+}
+
+// The note with its access level, or null if this user may not see it.
+export function getAccessible(noteId, userId) {
+  return toNote(statements.getAccessible.get({ noteId, userId }));
+}
+
+export function listAll() {
+  return statements.listAll.all().map(toNote);
+}
+
+export function create(userId, { title, body }) {
+  const { lastInsertRowid } = statements.insert.run(userId, title, body);
+  return getAccessible(Number(lastInsertRowid), userId);
+}
+
+const UPDATABLE = { title: 'title', body: 'body' };
+
+export function update(noteId, userId, changes) {
+  const sets = [];
+  const params = [];
+  for (const [field, value] of Object.entries(changes)) {
+    if (!UPDATABLE[field]) continue;
+    sets.push(`${UPDATABLE[field]} = ?`);
+    params.push(value);
+  }
+  sets.push(`updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`);
+  db.prepare(`UPDATE notes SET ${sets.join(', ')} WHERE id = ?`).run(...params, noteId);
+  return getAccessible(noteId, userId);
+}
+
+export function remove(noteId) {
+  statements.remove.run(noteId);
+}
+
+export function share(noteId, ownerId, email) {
+  const target = statements.userByEmail.get(email);
+  if (!target) throw new HttpError(404, `No user with email ${email}`);
+  if (target.id === ownerId) throw new HttpError(400, 'You already own this note');
+  try {
+    statements.share.run(noteId, target.id);
+  } catch (err) {
+    // A duplicate PRIMARY KEY is extended code 1555 (UNIQUE is 2067).
+    if (err.code === 'ERR_SQLITE_ERROR' && (err.errcode === 1555 || err.errcode === 2067)) {
+      throw new HttpError(409, `Already shared with ${email}`);
+    }
+    throw err;
+  }
+}
+</script>
+<script type="text/plain" class="code" data-file="src/controllers/notes.controller.js">
+import * as notesService from '../services/notes.service.js';
+import { HttpError } from '../utils/httpError.js';
+
+// Every :id route starts here. No access => 404, never 403: a stranger
+// can't tell "exists but private" from "doesn't exist".
+function loadNote(req) {
+  const note = notesService.getAccessible(req.validated.params.id, req.user.id);
+  if (!note) throw new HttpError(404, `No note with id ${req.validated.params.id}`);
+  return note;
+}
+
+// Shared users CAN see the note, so for them 403 is the honest answer.
+function assertOwner(note) {
+  if (note.access !== 'owner') throw new HttpError(403, 'Only the owner can change this note');
+}
+
+export function list(req, res) {
+  const data = notesService.listFor(req.user.id);
+  res.json({ count: data.length, data });
+}
+
+export function getOne(req, res) {
+  res.json(loadNote(req));
+}
+
+export function create(req, res) {
+  const note = notesService.create(req.user.id, req.validated.body);
+  res.status(201).location(`/api/notes/${note.id}`).json(note);
+}
+
+export function update(req, res) {
+  const note = loadNote(req);
+  assertOwner(note);
+  res.json(notesService.update(note.id, req.user.id, req.validated.body));
+}
+
+export function remove(req, res) {
+  const note = loadNote(req);
+  assertOwner(note);
+  notesService.remove(note.id);
+  res.status(204).end();
+}
+
+export function share(req, res) {
+  const note = loadNote(req);
+  assertOwner(note);
+  notesService.share(note.id, req.user.id, req.validated.body.email);
+  res.status(201).json({ noteId: note.id, sharedWith: req.validated.body.email });
+}
+
+export function listAll(req, res) {
+  const data = notesService.listAll();
+  res.json({ count: data.length, data });
+}
+</script>
+<script type="text/plain" class="code" data-file="src/routes/notes.routes.js">
+import { Router } from 'express';
+import * as notes from '../controllers/notes.controller.js';
+import { requireAuth, requireRole } from '../middleware/auth.js';
+import { validate } from '../middleware/validate.js';
+import { noteIdParams, createNoteBody, updateNoteBody, shareBody } from '../schemas/notes.schema.js';
+
+export const notesRouter = Router();
+notesRouter.use(requireAuth); // every notes route needs a logged-in user
+
+notesRouter.get('/', notes.list);
+notesRouter.post('/', validate({ body: createNoteBody }), notes.create);
+notesRouter.get('/:id', validate({ params: noteIdParams }), notes.getOne);
+notesRouter.patch('/:id', validate({ params: noteIdParams, body: updateNoteBody }), notes.update);
+notesRouter.delete('/:id', validate({ params: noteIdParams }), notes.remove);
+notesRouter.post('/:id/shares', validate({ params: noteIdParams, body: shareBody }), notes.share);
+
+export const adminNotesRouter = Router();
+adminNotesRouter.use(requireAuth, requireRole('admin'));
+adminNotesRouter.get('/', notes.listAll);
+</script>
+  <p>Finally, in <code>app.js</code>, import both routers and mount them: <code>app.use('/api/notes', notesRouter)</code> and <code>app.use('/api/admin/notes', adminNotesRouter)</code>, before <code>notFound</code>.</p>
+  </div></details>
+</section>
+
+<h2 data-short="Check yourself">Check yourself</h2>
+<details><summary>Why hash passwords with scrypt instead of SHA-256?</summary><div class="body"><p>SHA-256 is designed to be fast: an attacker with a leaked database can test billions of guesses per second. scrypt is designed to be slow and memory-hungry, so each guess costs real time and hardware.</p></div></details>
+<details><summary>A client edits its JWT payload to change "sub":"2" into "sub":"1". What happens?</summary><div class="body"><p><code>jwt.verify</code> throws, because the signature no longer matches the changed payload, and <code>requireAuth</code> answers 401. Only someone with <code>JWT_SECRET</code> can produce a valid signature.</p></div></details>
+<details><summary>A user is deleted, but their token still has 40 minutes left. Can they keep using the API?</summary><div class="body"><p>Not in this design. <code>requireAuth</code> loads the user from the database on every request and answers 401 when the user is gone. A design that trusted the token alone would accept them until it expired.</p></div></details>
+<details><summary>When should an API answer 404 rather than 403 for something you're not allowed to access?</summary><div class="body"><p>When merely revealing that the resource exists would leak information, such as private notes, other people's orders or hidden accounts. Use 403 when the user already knows it exists, for example a shared note they can read but not edit.</p></div></details>
+
+<nav id="lesson-foot" aria-label="Lesson navigation"></nav>
+</article>
+</main>
+</div>
+<script src="assets/app.js"></script>
+</body>
+</html>

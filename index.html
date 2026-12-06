@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Express &amp; REST, line by line</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=JetBrains+Mono:wght@400;600&family=Outfit:wght@600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="assets/style.css">
+<style>
+  .pipe .box { fill: light-dark(#ffffff, #0d2440); stroke: light-dark(#10223a, #7cc7f2); stroke-width: 2.5 }
+  .pipe .shade { fill: light-dark(#2b8fc6, #071426); opacity: .45 }
+  .pipe .gate { fill: light-dark(#e9f6fd, #163b60); stroke: light-dark(#10223a, #7cc7f2); stroke-width: 2.5 }
+  .pipe .lane { stroke: light-dark(#10223a, #cfe6f7); stroke-width: 3; fill: none }
+  .pipe .lane.dash { stroke-dasharray: 2 9; stroke-linecap: round }
+  .pipe .lbl { fill: light-dark(#10223a, #eaf4fb); font-size: 17px; font-weight: 600 }
+  .pipe .small { fill: light-dark(#10223a, #cfe6f7); font-size: 15px }
+  .pipe .mono { font-family: var(--mono); font-size: 14.5px; fill: light-dark(#10223a, #eaf4fb) }
+  .pipe .req { fill: #ff7a1a }
+  .pipe .res { fill: light-dark(#ffffff, #6fd6a0); stroke: #10223a; stroke-width: 2 }
+  .figcap { font-size: 15px; margin-top: 10px; opacity: .9 }
+  .setup-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 28px; align-items: start }
+  @media (max-width: 800px) { .setup-grid { grid-template-columns: 1fr } }
+</style>
+</head>
+<body>
+<header id="topbar"></header>
+
+<section class="hero">
+  <div class="hero-grid">
+    <div>
+      <h1>Learn Express and REST APIs by reading every line</h1>
+      <p>A course where the comments do the teaching. Each lesson gives you working code with every line explained. You type it in, run it, watch it work, then solve a realistic scenario with it. By the capstone you'll be building production-shaped APIs on your own.</p>
+      <a class="cta" href="01-first-server.html">Start lesson 1</a>
+      <a class="ghost" href="#lessons">See all lessons</a>
+    </div>
+    <figure style="margin:0">
+      <svg class="pipe" viewBox="0 0 640 360" role="img" aria-labelledby="pipe-title">
+        <title id="pipe-title">A request travels from the client through middleware to a route handler, and the response travels back.</title>
+        <!-- lanes -->
+        <path class="lane" d="M 112 96 H 506"/>
+        <path d="M 498 88 L 512 96 L 498 104" class="lane"/>
+        <path class="lane dash" d="M 506 270 H 112"/>
+        <path d="M 124 262 L 110 270 L 124 278" class="lane"/>
+        <!-- client -->
+        <rect class="shade" x="14" y="58" width="96" height="250" rx="16"/>
+        <rect class="box" x="6" y="50" width="96" height="250" rx="16"/>
+        <text class="lbl" x="54" y="182" text-anchor="middle">Client</text>
+        <text class="small" x="54" y="206" text-anchor="middle">browser,</text>
+        <text class="small" x="54" y="226" text-anchor="middle">app, curl</text>
+        <!-- middleware gates -->
+        <g>
+          <rect class="shade" x="160" y="62" width="62" height="236" rx="31"/>
+          <rect class="gate" x="154" y="56" width="62" height="236" rx="31"/>
+          <rect class="shade" x="256" y="62" width="62" height="236" rx="31"/>
+          <rect class="gate" x="250" y="56" width="62" height="236" rx="31"/>
+          <rect class="shade" x="352" y="62" width="62" height="236" rx="31"/>
+          <rect class="gate" x="346" y="56" width="62" height="236" rx="31"/>
+          <text class="mono" transform="translate(190 176) rotate(-90)" text-anchor="middle">express.json()</text>
+          <text class="mono" transform="translate(286 176) rotate(-90)" text-anchor="middle">logger</text>
+          <text class="mono" transform="translate(382 176) rotate(-90)" text-anchor="middle">requireAuth</text>
+          <text class="lbl" x="281" y="330" text-anchor="middle">middleware, in order</text>
+        </g>
+        <!-- route handler -->
+        <rect class="shade" x="526" y="58" width="108" height="250" rx="16"/>
+        <rect class="box" x="518" y="50" width="108" height="250" rx="16"/>
+        <text class="lbl" x="572" y="166" text-anchor="middle">Route</text>
+        <text class="lbl" x="572" y="188" text-anchor="middle">handler</text>
+        <text class="mono" x="572" y="222" text-anchor="middle">GET</text>
+        <text class="mono" x="572" y="242" text-anchor="middle">/books/:id</text>
+        <!-- lane labels -->
+        <text class="small" x="300" y="34" text-anchor="middle">request: GET /books/7 · headers · body</text>
+        <!-- moving packets -->
+        <circle class="req" r="11">
+          <animateMotion path="M 112 96 H 506" dur="4s" repeatCount="indefinite"/>
+        </circle>
+        <rect class="res" x="-15" y="-11" width="30" height="22" rx="5">
+          <animateMotion path="M 506 270 H 112" dur="4s" begin="2s" repeatCount="indefinite"/>
+        </rect>
+      </svg>
+      <figcaption class="figcap">Every Express app is this picture: a request goes through middleware in order until a route handler sends the response back. Each lesson adds one piece of it.</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="band">
+  <div class="wrap">
+    <h2 style="margin-top:0">How each lesson works</h2>
+    <div class="how">
+      <div><h3>1. Read the code</h3><p>Every block is complete and runnable. The comments in it are the lesson, so read them as carefully as the paragraphs.</p></div>
+      <div><h3>2. Type it and run it</h3><p>Typing beats pasting, because you'll notice the details. Each lesson tells you what to run and what you should see.</p></div>
+      <div><h3>3. Poke at it</h3><p>"Try this" boxes ask you to break things on purpose. Watching an error happen teaches more than reading about it.</p></div>
+      <div><h3>4. Solve the scenario</h3><p>Each lesson ends with a real-world brief. Build it yourself first, then compare with the reference solution.</p></div>
+    </div>
+  </div>
+</section>
+
+<section class="band alt">
+  <div class="wrap setup-grid">
+    <div>
+      <h2 style="margin-top:0">Before you start</h2>
+      <p>You need to know basic JavaScript: variables, functions, arrays, objects, arrow functions and <code>async</code>/<code>await</code>. You don't need any backend experience.</p>
+      <p><strong>Install Node.js 22 or newer</strong> (24 LTS recommended) from <a href="https://nodejs.org">nodejs.org</a>. Lesson 7 uses the SQLite database that ships inside Node, which needs 22.13 or newer.</p>
+      <p><strong>An editor:</strong> VS Code is a good choice. Its <em>REST Client</em> extension lets you send requests from a <code>.http</code> file, which this course shows alongside PowerShell and curl commands.</p>
+      <p>Commands are shown for <strong>PowerShell</strong> (Windows) and <strong>curl</strong> (macOS, Linux, Git Bash). Pick a tab once and every page remembers your choice.</p>
+    </div>
+    <div>
+      <p>Check your setup by opening a terminal and running:</p>
+      <div class="tabs">
+<script type="text/plain" class="code" data-lang="ps" data-tab="PowerShell">
+node --version   # should print v22.13.0 or higher
+npm --version    # npm comes with Node
+</script>
+<script type="text/plain" class="code" data-lang="sh" data-tab="curl">
+node --version   # should print v22.13.0 or higher
+npm --version    # npm comes with Node
+curl --version   # used to send test requests
+</script>
+      </div>
+      <div class="tip"><b>Where to put your code</b><p>Make one folder per lesson, for example <code>Learning_Path\express-practice\lesson-01</code>. From lesson 5 onwards you'll keep growing a single project, and the lesson says when to copy it forward.</p></div>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="lessons">
+  <div class="wrap">
+    <h2 style="margin-top:0">The lessons</h2>
+    <p>Lessons 1–4 cover the core of Express in a single file. Lessons 5–10 grow one realistic project, a bookshelf API, into a structured, tested, database-backed service. The capstone asks you to build a new API from a spec without step-by-step help.</p>
+    <ol class="course-list" id="course-list"></ol>
+  </div>
+</section>
+
+<section class="band alt">
+  <div class="wrap">
+    <h2 style="margin-top:0">What "intermediate" means here</h2>
+    <p>When you finish the capstone you'll be able to do all of this without a tutorial open:</p>
+    <ul>
+      <li>Design REST endpoints with sensible URLs, methods and status codes.</li>
+      <li>Structure an Express app into routers, controllers and services you can test.</li>
+      <li>Validate every input and return consistent, useful error responses.</li>
+      <li>Store data in a SQL database safely, with prepared statements.</li>
+      <li>Sign users up and in, hash passwords, issue JWTs, and protect routes by owner and role.</li>
+      <li>Add pagination, sorting, CORS, security headers and rate limits.</li>
+      <li>Write automated tests that prove your API works.</li>
+    </ul>
+  </div>
+</section>
+
+<script src="assets/app.js"></script>
+<script>
+  { // respect reduced motion for the SVG animation
+    const svg = document.querySelector('.pipe');
+    if (svg && matchMedia('(prefers-reduced-motion: reduce)').matches) svg.pauseAnimations();
+  }
+</script>
+</body>
+</html>

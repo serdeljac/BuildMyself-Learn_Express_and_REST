@@ -1,0 +1,1281 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>11 · Capstone: the gym booking API</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=JetBrains+Mono:wght@400;600&family=Outfit:wght@600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<header id="topbar"></header>
+<div class="shell">
+<nav class="sidebar" id="sidebar" aria-label="Lessons"></nav>
+<main>
+<article class="content">
+
+<header class="lesson-head">
+  <div class="kicker">Lesson 11 · Capstone · about 4 hours</div>
+  <h1>Capstone: the gym booking API</h1>
+  <p class="lede">Time to build a whole API from a brief, the way you would at work. This page gives you the brief, the data model, the foundation code and two new ideas you'll need. Then the building is yours, milestone by milestone, with hints if you get stuck and a complete, tested reference solution to compare against at the end.</p>
+  <div class="learn">
+    <h4>You will practise</h4>
+    <ul><li>Turning a brief into endpoints, status codes and rules</li><li>Three roles and "owner or admin" permissions</li><li>Related tables, JOINs and computed fields</li></ul>
+    <ul><li>Dates and time zones done right</li><li>Race conditions, and atomic writes that prevent them</li><li>Proving every rule with automated tests</li></ul>
+  </div>
+</header>
+<ul class="toc" id="toc"></ul>
+
+<h2 data-short="The brief">The brief</h2>
+<p><strong>Pulse</strong> is a small gym that runs group classes: spin, yoga, boxing. Today members sign up on a paper sheet at the front desk. Classes get overbooked, people sign up twice, and nobody knows how many spots are left without walking over. The owner wants an API that a website and a mobile app can use:</p>
+<ul>
+  <li><strong>Members</strong> browse the schedule, book a spot, see their bookings and cancel them.</li>
+  <li><strong>Instructors</strong> schedule their own classes, change or cancel them, and see who's coming.</li>
+  <li><strong>Admins</strong> (the owner) can do anything, including cancelling a member's booking at the last minute.</li>
+</ul>
+<p>The owner's two hard rules: <em>a class can never have more people than spots</em>, and <em>members can't cancel less than 2 hours before a class</em>, because the instructor needs to know who's coming.</p>
+
+<h2 data-short="The plan">The plan: roles, endpoints, shapes</h2>
+<p>Before writing code, professionals turn a brief into a contract: which URLs exist, who may call them and what each answers. Here's the contract for Pulse. The auth, users and health endpoints come unchanged from the bookshelf.</p>
+<div class="scroll"><table class="tbl">
+  <tr><th>Method and path</th><th>Who</th><th>Success</th><th>Expected errors</th></tr>
+  <tr><td><code>GET /api/classes</code></td><td>anyone</td><td>200, upcoming classes, paginated</td><td>400 bad filters</td></tr>
+  <tr><td><code>GET /api/classes/:id</code></td><td>anyone</td><td>200</td><td>404</td></tr>
+  <tr><td><code>POST /api/classes</code></td><td>instructor, admin</td><td>201 + <code>Location</code></td><td>400, 401, 403</td></tr>
+  <tr><td><code>PATCH /api/classes/:id</code></td><td>its instructor, admin</td><td>200</td><td>400, 403, 404, 409 started / capacity too low</td></tr>
+  <tr><td><code>DELETE /api/classes/:id</code></td><td>its instructor, admin</td><td>204, bookings go too</td><td>403, 404</td></tr>
+  <tr><td><code>GET /api/classes/:id/bookings</code></td><td>its instructor, admin</td><td>200, the attendee list</td><td>403, 404</td></tr>
+  <tr><td><code>POST /api/classes/:id/bookings</code></td><td>logged in</td><td>201 + <code>Location</code></td><td>401, 404, 409 started / already booked / full</td></tr>
+  <tr><td><code>GET /api/bookings</code></td><td>logged in: their own</td><td>200, <code>?when=upcoming</code> (default) or <code>past</code></td><td>400</td></tr>
+  <tr><td><code>GET /api/bookings/:id</code></td><td>its owner, admin</td><td>200</td><td>404, also for other people's bookings</td></tr>
+  <tr><td><code>DELETE /api/bookings/:id</code></td><td>its owner, admin</td><td>204, the spot is free again</td><td>404, 409 too late to cancel</td></tr>
+</table></div>
+<p>A class in responses looks like this. <code>endsAt</code>, <code>booked</code> and <code>spotsLeft</code> aren't stored anywhere: the API computes them, so they can never be out of date.</p>
+<script type="text/plain" class="code" data-lang="json" data-title="A class">
+{
+  "id": 7,
+  "title": "Evening spin",
+  "startsAt": "2026-12-10T17:00:00.000Z",
+  "endsAt": "2026-12-10T18:00:00.000Z",
+  "durationMinutes": 60,
+  "capacity": 12,
+  "booked": 9,
+  "spotsLeft": 3,
+  "instructor": { "id": 2, "name": "Ana" }
+}
+</script>
+<script type="text/plain" class="code" data-lang="json" data-title="A booking">
+{
+  "id": 31,
+  "bookedAt": "2026-12-04T09:12:44.512Z",
+  "userId": 5,
+  "class": { "id": 7, "title": "Evening spin", "startsAt": "2026-12-10T17:00:00.000Z", "durationMinutes": 60 }
+}
+</script>
+
+<h3>The rules your finished API must follow</h3>
+<ol class="steps">
+  <li><p>Class times must include a time zone (<code>Z</code> or an offset like <code>+01:00</code>), must be in the future, and are always returned in UTC.</p></li>
+  <li><p><code>durationMinutes</code> is 15–180 (default 60), <code>capacity</code> is 1–50, <code>title</code> is 1–100 characters.</p></li>
+  <li><p>The schedule shows only classes that haven't started, soonest first. It can be filtered with <code>from</code>, <code>to</code>, <code>instructorId</code> and <code>q</code> (title search), and paginated with <code>page</code> and <code>pageSize</code> (max 50).</p></li>
+  <li><p>A class that has started can't be changed. Capacity can't be lowered below the number already booked.</p></li>
+  <li><p>A person holds at most one spot per class. Nobody can book a class that's full or has started. <strong>A class is never overbooked, even when many people book at the same moment.</strong></p></li>
+  <li><p>Members can cancel their bookings up to 2 hours before the start. Admins can cancel any booking at any time.</p></li>
+  <li><p>Nobody can see, or find out about, someone else's bookings, except the class's instructor (attendee list) and admins.</p></li>
+  <li><p>Every error uses the standard error shape from lesson 6, and every rule above is covered by a test.</p></li>
+</ol>
+
+<h2 data-short="Set up">Set up the project</h2>
+<p>You won't start from zero. Everything in <code>bookshelf-api</code> that isn't about books is a reusable foundation: config, server, error handling, validation, logging, rate limits, auth and users. Copy the project and remove the book-specific parts. Run this <em>next to</em> your <code>bookshelf-api</code> folder, not inside it:</p>
+<div class="tabs">
+<script type="text/plain" class="code" data-lang="ps" data-tab="PowerShell">
+Copy-Item -Recurse bookshelf-api studio-api
+cd studio-api
+
+# Remove the book-specific code, data and tests. The foundation stays.
+# -ErrorAction SilentlyContinue: don't complain about files you never created.
+Remove-Item -Recurse -Force -ErrorAction SilentlyContinue data, scripts\make-admin.js, src\schemas\books.schema.js, src\services\books.service.js, src\controllers\books.controller.js, src\routes\books.routes.js, tests\books.test.js, tests\permissions.test.js
+</script>
+<script type="text/plain" class="code" data-lang="sh" data-tab="curl">
+cp -r bookshelf-api studio-api
+cd studio-api
+
+# Remove the book-specific code, data and tests. The foundation stays.
+# -f: don't complain about files you never created.
+rm -rf data scripts/make-admin.js src/schemas/books.schema.js src/services/books.service.js \
+  src/controllers/books.controller.js src/routes/books.routes.js \
+  tests/books.test.js tests/permissions.test.js
+</script>
+</div>
+<p>Also delete any scenario files you added to the bookshelf (favourites, notes and so on). Then make three small edits by hand:</p>
+<ul>
+  <li>In <code>src/app.js</code>, delete the <code>booksRouter</code> import and its <code>app.use('/api/books', ...)</code> line. You'll mount the new routers as you build them.</li>
+  <li>In <code>src/server.js</code>, change <code>Bookshelf API</code> in the startup message to <code>Pulse API</code>.</li>
+  <li>In <code>.env</code> and <code>.env.example</code>, change <code>DB_FILE</code> to <code>data/studio.db</code>. Keep your <code>JWT_SECRET</code>.</li>
+  <li>In <code>package.json</code>, rename the project and swap the <code>make-admin</code> script for <code>set-role</code>:</li>
+</ul>
+<script type="text/plain" class="code" data-lang="json" data-file="package.json">
+{
+  "name": "studio-api",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "node --watch --env-file-if-exists=.env src/server.js",
+    "start": "node --env-file-if-exists=.env src/server.js",
+    "set-role": "node --env-file-if-exists=.env scripts/set-role.js",
+    "test": "node --env-file=.env.test --test",
+    "test:watch": "node --env-file=.env.test --test --watch"
+  },
+  "dependencies": {
+    "cors": "^2.8.6",
+    "express": "^5.3.0",
+    "express-rate-limit": "^8.7.5",
+    "helmet": "^8.3.0",
+    "jsonwebtoken": "^9.0.3",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "supertest": "^7.3.2"
+  }
+}
+</script>
+
+<h3>The data model</h3>
+<p>Three tables. Read the comments: most of the business rules that can live in the database, do.</p>
+<script type="text/plain" class="code" data-file="src/db/migrations.js">
+// ------------------------------------------------------------
+// src/db/migrations.js — the gym's data model, as one first migration.
+// (A new project starts its migration history fresh.)
+//
+//   users ──< classes        an instructor runs many classes
+//   users ──< bookings >── classes
+//                            a booking links one user to one class
+// ------------------------------------------------------------
+export const migrations = [
+  // ---- 1: users, classes, bookings ----
+  `
+  CREATE TABLE users (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    email          TEXT    NOT NULL UNIQUE COLLATE NOCASE,
+    name           TEXT    NOT NULL,
+    password_hash  TEXT    NOT NULL,
+    -- NEW: a third role. Instructors run classes; admins run the gym.
+    role           TEXT    NOT NULL DEFAULT 'member' CHECK (role IN ('member', 'instructor', 'admin')),
+    created_at     TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+  );
+
+  CREATE TABLE classes (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    title             TEXT    NOT NULL,
+    -- No ON DELETE rule, so SQLite REFUSES to delete a user who still has
+    -- classes: a class must never silently lose its instructor.
+    instructor_id     INTEGER NOT NULL REFERENCES users(id),
+    -- Always UTC in one exact format, e.g. 2026-12-10T17:00:00.000Z.
+    -- Because every value has the same shape, text comparison and sorting
+    -- give the same answer as time comparison and sorting.
+    starts_at         TEXT    NOT NULL,
+    duration_minutes  INTEGER NOT NULL CHECK (duration_minutes BETWEEN 15 AND 180),
+    capacity          INTEGER NOT NULL CHECK (capacity BETWEEN 1 AND 50),
+    created_at        TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+  );
+  -- The schedule is almost always read "by time", so index that column.
+  CREATE INDEX classes_starts_at_idx ON classes (starts_at);
+
+  CREATE TABLE bookings (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    -- Cancelling a class (or deleting an account) removes its bookings too.
+    class_id    INTEGER NOT NULL REFERENCES classes(id) ON DELETE CASCADE,
+    user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    -- One spot per person per class, guaranteed by the database itself.
+    -- This also creates an index starting with class_id, which makes
+    -- "how many bookings does class X have?" fast.
+    UNIQUE (class_id, user_id)
+  );
+  -- "My bookings" looks bookings up by user, so index that too.
+  CREATE INDEX bookings_user_idx ON bookings (user_id);
+  `,
+];
+</script>
+<p>Replace <code>database.js</code> with this version. It's the bookshelf's, minus the sample books: there's no sensible sample schedule, because classes must be in the future.</p>
+<script type="text/plain" class="code" data-file="src/db/database.js">
+// ------------------------------------------------------------
+// src/db/database.js — open the database and bring its schema up to date.
+// Same as the bookshelf's (lesson 7), without the seed data.
+// ------------------------------------------------------------
+import { DatabaseSync } from 'node:sqlite';
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { config } from '../config.js';
+import { migrations } from './migrations.js';
+
+if (config.dbFile !== ':memory:') {
+  mkdirSync(dirname(config.dbFile), { recursive: true });
+}
+
+export const db = new DatabaseSync(config.dbFile);
+
+// Without this, SQLite ignores REFERENCES and ON DELETE CASCADE entirely.
+db.exec('PRAGMA foreign_keys = ON');
+db.exec('PRAGMA journal_mode = WAL');
+
+// Apply every migration the database hasn't seen yet, each in a transaction.
+function migrate() {
+  const { user_version: applied } = db.prepare('PRAGMA user_version').get();
+
+  for (let i = applied; i < migrations.length; i++) {
+    db.exec('BEGIN');
+    try {
+      db.exec(migrations[i]);
+      db.exec(`PRAGMA user_version = ${i + 1}`);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+}
+
+migrate();
+</script>
+<p>And a script to hand out roles, since there are three of them now:</p>
+<script type="text/plain" class="code" data-file="scripts/set-role.js">
+// ------------------------------------------------------------
+// scripts/set-role.js — give a user a role from the command line:
+//   npm run set-role -- ana@example.com instructor
+// The first admin has to be made this way. There's deliberately no
+// API for it, or anyone could make themselves admin.
+// ------------------------------------------------------------
+import { db } from '../src/db/database.js';
+
+const ROLES = ['member', 'instructor', 'admin'];
+const [emailArg, role] = process.argv.slice(2);
+const email = emailArg?.trim().toLowerCase();
+
+if (!email || !ROLES.includes(role)) {
+  console.error(`Usage: npm run set-role -- someone@example.com <${ROLES.join('|')}>`);
+  process.exit(1);
+}
+
+const result = db.prepare('UPDATE users SET role = ? WHERE email = ?').run(role, email);
+console.log(result.changes === 1 ? `${email} is now: ${role}` : `No user with email ${email}.`);
+</script>
+<p>Check the foundation works before building on it. Both should succeed: the server starts, and the auth and health tests from lesson 10 pass once you've added the new test helpers below.</p>
+<script type="text/plain" class="code" data-lang="sh" data-title="Terminal">
+npm run dev
+npm test
+</script>
+
+<h2 data-short="Dates & times">New idea 1: dates and time zones</h2>
+<p>"The class is at 18:00" is not a moment in time. 18:00 in Zagreb and 18:00 in New York are six hours apart. Time bugs are among the most common in real APIs, and almost all of them disappear if you follow a few rules:</p>
+<ol class="steps">
+  <li><p><strong>Accept only date-times with a zone.</strong> <code>2026-12-10T18:00:00+01:00</code> and <code>2026-12-10T17:00:00Z</code> (Z = UTC) are exact moments. <code>2026-12-10T18:00:00</code> is a guess, so reject it with a 400.</p></li>
+  <li><p><strong>Store UTC, in one format.</strong> <code>new Date(value).toISOString()</code> always gives the same fixed-width shape, so the stored strings compare and sort correctly as text.</p></li>
+  <li><p><strong>Send UTC back.</strong> Converting to the user's local time is the app's job, because only the app knows where the user is.</p></li>
+  <li><p><strong>Work out "now" in your code</strong> and pass it into SQL as a parameter. That keeps one clock, and tests can move classes around it.</p></li>
+</ol>
+<script type="text/plain" class="code" data-title="Try these in the Node REPL (type node)">
+new Date('2026-12-10T18:00:00+01:00').toISOString()
+// '2026-12-10T17:00:00.000Z'  <- the same moment, written in UTC
+
+new Date('2026-12-10T18:00:00').toISOString()
+// No zone: JavaScript assumes the SERVER's local zone. The answer changes
+// depending on where the server runs. That's exactly why we reject it.
+
+'2026-12-10T17:00:00.000Z' < '2026-12-10T19:30:00.000Z'
+// true: same-format UTC strings compare like the times they represent
+</script>
+<p>Zod's <code>z.iso.datetime({ offset: true })</code> accepts exactly the first kind. Add <code>.transform()</code> to convert to UTC as part of validation:</p>
+<script type="text/plain" class="code" data-title="The date-time schema you'll use">
+export const dateTime = z.iso
+  .datetime({ offset: true, abort: true, error: 'must be a date-time with a time zone, e.g. 2026-12-10T18:00:00Z' })
+  .transform((value) => new Date(value).toISOString());
+</script>
+<div class="warn"><b>The plus sign in URLs</b><p>In a query string, <code>+</code> means a space, so <code>?from=2026-12-10T18:00:00+01:00</code> arrives as <code>18:00:00 01:00</code> and fails validation. Clients must encode it as <code>%2B</code>, or simply send UTC times with <code>Z</code> in URLs.</p></div>
+
+<h2 data-short="Race conditions">New idea 2: race conditions</h2>
+<p>The obvious way to book a spot is "check, then act": count the bookings, and if there's room, insert one. Now picture one spot left and two people tapping "Book" at the same moment:</p>
+<div class="scroll"><table class="tbl">
+  <tr><th>Step</th><th>Ana's request</th><th>Ben's request</th></tr>
+  <tr><td>1</td><td>counts bookings: 11 of 12, room!</td><td></td></tr>
+  <tr><td>2</td><td></td><td>counts bookings: 11 of 12, room!</td></tr>
+  <tr><td>3</td><td>inserts: 12 of 12</td><td></td></tr>
+  <tr><td>4</td><td></td><td>inserts: <strong>13 of 12</strong></td></tr>
+</table></div>
+<p>Each request did the right thing on its own; together they broke the rule. That's a <strong>race condition</strong>. In your current app it can't happen yet: <code>node:sqlite</code> is synchronous, so Node can't switch to another request between the count and the insert. But it becomes real as soon as there's an <code>await</code> between the check and the write (an async database driver, a payment check), or you run two copies of the server for more capacity, which is normal in production. Code that's only correct by luck will eventually break.</p>
+<p>The fix: <strong>make the database check and write in one atomic step</strong>, a single statement that nothing can interrupt.</p>
+<script type="text/plain" class="code" data-title="An insert that only happens if there's room">
+const insertIfSpace = db.prepare(`
+  INSERT INTO bookings (class_id, user_id)
+  SELECT c.id, ? FROM classes c
+  WHERE c.id = ?
+    AND (SELECT COUNT(*) FROM bookings b WHERE b.class_id = c.id) < c.capacity
+`);
+
+const result = insertIfSpace.run(userId, classId);
+
+// result.changes is the number of rows inserted:
+//   1 -> booked
+//   0 -> the WHERE found no room, so nothing was inserted: the class is full
+if (result.changes === 0) throw new HttpError(409, 'This class is full');
+</script>
+<ul class="lines">
+  <li><code>INSERT ... SELECT</code><span>Instead of fixed <code>VALUES</code>, insert whatever rows the <code>SELECT</code> returns: one row if the conditions hold, none if they don't.</span></li>
+  <li><code>SELECT c.id, ?</code><span>The row to insert: the class id and the user id (the first <code>?</code>).</span></li>
+  <li><code>WHERE c.id = ? AND (...) &lt; c.capacity</code><span>Only if the class exists and its current count is below capacity. The count and the insert happen inside one statement, which SQLite runs while holding its write lock, so no other booking can slip in between.</span></li>
+  <li><code>UNIQUE (class_id, user_id)</code><span>The same idea for "one spot per person": the database rejects the duplicate (error code 2067, lesson 7) even if two requests from the same person race each other.</span></li>
+</ul>
+<div class="why"><b>The general lesson</b><p>Rules that must <em>always</em> hold (capacity, uniqueness, balances that mustn't go negative) belong in the database: in constraints, in conditional statements, or in transactions. Checks in JavaScript are still useful for friendly error messages, but the database is the final guard.</p></div>
+<div class="tip"><b>See it for yourself</b><p>Once your tests are written (milestone 5), try the naive version: make <code>book()</code> <code>async</code> (and <code>await</code> it in the controller), count the bookings, <code>await new Promise((r) =&gt; setTimeout(r, 5))</code> to stand in for something like a payment check, then do a plain <code>INSERT</code>. The "everyone books at once" test reports 10 bookings in a class with 3 spots. Put the atomic insert back and it passes again.</p></div>
+
+<h2 data-short="Test helpers">Test helpers</h2>
+<p>Replace <code>tests/helpers.js</code> with this version. It creates users with any role, creates classes, and can "time travel" a class into the past, which the API rightly refuses to do.</p>
+<script type="text/plain" class="code" data-file="tests/helpers.js">
+// ------------------------------------------------------------
+// tests/helpers.js — shared setup for the gym's tests.
+// ------------------------------------------------------------
+import request from 'supertest';
+import { app } from '../src/app.js';
+import { db } from '../src/db/database.js';
+
+let counter = 0;
+
+// Register a new user through the API. Roles other than member are set
+// directly in the database, just like scripts/set-role.js does.
+export async function createUser({ role = 'member' } = {}) {
+  counter += 1;
+  const res = await request(app)
+    .post('/api/auth/register')
+    .send({ email: `user${counter}@test.dev`, name: `User ${counter}`, password: 'password123' });
+
+  if (res.status !== 201) {
+    throw new Error(`createUser failed: ${res.status} ${JSON.stringify(res.body)}`);
+  }
+
+  const user = res.body.user;
+  if (role !== 'member') {
+    db.prepare('UPDATE users SET role = ? WHERE id = ?').run(role, user.id);
+    user.role = role;
+  }
+  return { ...user, token: res.body.token, auth: { Authorization: `Bearer ${res.body.token}` } };
+}
+
+// An ISO date-time `hours` from now. Negative numbers are in the past.
+export function hoursFromNow(hours) {
+  return new Date(Date.now() + hours * 60 * 60 * 1000).toISOString();
+}
+
+// Schedule a class through the API as `instructor`. By default it starts in
+// two days and has 10 spots; override anything with `fields`.
+export async function createClass(instructor, fields = {}) {
+  counter += 1;
+  const res = await request(app)
+    .post('/api/classes')
+    .set(instructor.auth)
+    .send({ title: `Class ${counter}`, startsAt: hoursFromNow(48), capacity: 10, ...fields });
+
+  if (res.status !== 201) {
+    throw new Error(`createClass failed: ${res.status} ${JSON.stringify(res.body)}`);
+  }
+  return res.body;
+}
+
+// "Time travel": move a class to any moment, even the past. Tests need
+// classes that have started or finished, but the API (correctly) won't
+// schedule one there, so we go to the database directly.
+export function moveClass(classId, startsAt) {
+  db.prepare('UPDATE classes SET starts_at = ? WHERE id = ?').run(startsAt, classId);
+}
+
+// Book a spot as `user`. Returns the supertest response.
+export function book(user, classId) {
+  return request(app).post(`/api/classes/${classId}/bookings`).set(user.auth);
+}
+</script>
+
+<section class="scenario" id="scenario">
+  <span class="badge">Capstone</span>
+  <h2 data-short="Build it">Build it</h2>
+  <p class="story">You have the contract, the data model, the foundation and the helpers. Build the API one milestone at a time. After each one, run <code>npm test</code> and try the endpoints by hand. Every pattern you need appeared in an earlier lesson; the lesson numbers in the hints tell you where to look.</p>
+  <h3>Milestones</h3>
+  <ol class="steps">
+    <li><p><strong>Read the schedule.</strong> <code>src/schemas/classes.schema.js</code> with the date-time schema and a list query; a classes service with <code>list</code> and <code>getById</code> that compute <code>endsAt</code>, <code>booked</code> and <code>spotsLeft</code>; a controller; a router; mount it at <code>/api/classes</code>.</p></li>
+    <li><p><strong>Schedule classes.</strong> <code>POST</code> for instructors and admins, then <code>PATCH</code> and <code>DELETE</code> for the class's own instructor or an admin, with the "started" and "capacity" rules.</p></li>
+    <li><p><strong>Book a spot.</strong> A bookings service with the atomic insert, and <code>POST /api/classes/:id/bookings</code> with all three 409s.</p></li>
+    <li><p><strong>My bookings.</strong> A bookings router at <code>/api/bookings</code>: list (upcoming or past), get one, cancel with the 2-hour rule. Then the instructor's attendee list.</p></li>
+    <li><p><strong>Prove it.</strong> <code>tests/classes.test.js</code> and <code>tests/bookings.test.js</code>, with at least one test per rule, including many people booking at once.</p></li>
+  </ol>
+
+  <details><summary>Hint: milestone 1, computing fields in SQL</summary><div class="body"><p>Read every class through one shared <code>SELECT</code>, so all responses have the same shape. A subquery counts the bookings and a JOIN fetches the instructor's name:</p>
+<script type="text/plain" class="code" data-title="One SELECT for every class read">
+const SELECT_CLASS = `
+  SELECT c.*, u.name AS instructor_name,
+         (SELECT COUNT(*) FROM bookings b WHERE b.class_id = c.id) AS booked
+  FROM classes c
+  JOIN users u ON u.id = c.instructor_id
+`;
+// getById: `${SELECT_CLASS} WHERE c.id = ?`
+// list:    `${SELECT_CLASS} ${where} ORDER BY c.starts_at, c.id LIMIT ? OFFSET ?`
+</script>
+  <p>Then a <code>toClass(row)</code> mapper (lesson 7) adds <code>spotsLeft: row.capacity - row.booked</code> and <code>endsAt</code> (start plus <code>duration_minutes * 60_000</code> milliseconds). For the list, build the <code>WHERE</code> from the filters as in lesson 7, always starting with <code>c.starts_at &gt;= ?</code> (the <code>from</code> filter, defaulting to now). Paginate as in lesson 9.</p></div></details>
+
+  <details><summary>Hint: milestone 2, a Zod trap with PATCH</summary><div class="body"><p>In the bookshelf, <code>updateBookBody</code> was <code>createBookBody.partial()</code>. Here that would be a bug: <code>durationMinutes</code> has <code>.default(60)</code>, and Zod applies defaults even to optional fields, so a PATCH of just <code>{ "title": "..." }</code> would silently reset the duration to 60. Define the fields once without defaults, add the default only in the create schema, and build the update schema from the plain fields. Then write a test that proves PATCH leaves other fields alone.</p></div></details>
+
+  <details><summary>Hint: milestone 2, who may change a class</summary><div class="body"><p>Two layers, as in lesson 8. On the route, <code>requireRole('instructor', 'admin')</code> keeps members out with 403. In the controller, load the class (404 if missing), then check <code>user.role === 'admin' || cls.instructor.id === user.id</code> (403 otherwise). Business rules like "already started" and "capacity below bookings" go in the service and throw 409.</p></div></details>
+
+  <details><summary>Hint: milestone 3, the order of checks when booking</summary><div class="body"><p>Check in this order, each giving its own clear message: class exists (404), class hasn't started (409), the user hasn't booked it already (409), then the atomic insert, where <code>changes === 0</code> means full (409). Also catch the UNIQUE violation from the insert: it's the safety net for the same person booking twice at the same instant.</p></div></details>
+
+  <details><summary>Hint: milestone 4, other people's bookings</summary><div class="body"><p>Use one helper for both <code>GET</code> and <code>DELETE /api/bookings/:id</code>: load the booking, and if it doesn't exist <em>or</em> belongs to someone else (and the caller isn't an admin), throw the same 404. This is the "don't confirm it exists" rule from lesson 8's scenario. For the 2-hour rule, compare <code>Date.now()</code> with the start time minus 2 hours in milliseconds.</p></div></details>
+
+  <details><summary>Hint: milestone 5, testing "everyone books at once"</summary><div class="body"><p>Create a class with 3 spots and 10 users, then fire all bookings without awaiting each one: <code>await Promise.all(users.map((u) =&gt; book(u, cls.id)))</code>. Assert exactly three 201s and seven 409s, and that <code>spotsLeft</code> is 0.</p></div></details>
+
+  <details class="solution"><summary>Show the reference solution</summary><div class="body">
+  <p>Compare your solution with this one, not just whether it passes. There are many good ways to build this API. Where yours differs, ask yourself which one is clearer and which one is safer.</p>
+
+  <h3>Schemas</h3>
+<script type="text/plain" class="code" data-file="src/schemas/classes.schema.js">
+// ------------------------------------------------------------
+// src/schemas/classes.schema.js
+// ------------------------------------------------------------
+import { z } from 'zod';
+
+// A date-time WITH a time zone, converted to UTC in one fixed format.
+// abort: true stops at a bad format, so later checks never see garbage
+// (and the client gets one clear message instead of two).
+export const dateTime = z.iso
+  .datetime({ offset: true, abort: true, error: 'must be a date-time with a time zone, e.g. 2026-12-10T18:00:00Z' })
+  .transform((value) => new Date(value).toISOString());
+
+// Same, and also in the future. refine() runs on the transformed (UTC) value.
+const futureDateTime = dateTime.refine((value) => value > new Date().toISOString(), 'must be in the future');
+
+export const classIdParams = z.object({
+  id: z.coerce.number().int().positive(),
+});
+
+// The fields, WITHOUT defaults, shared by create and update.
+const classFields = {
+  title: z.string().trim().min(1, 'title cannot be empty').max(100),
+  startsAt: futureDateTime,
+  durationMinutes: z.number().int().min(15).max(180),
+  capacity: z.number().int().min(1).max(50),
+};
+
+export const createClassBody = z.object({
+  ...classFields,
+  durationMinutes: classFields.durationMinutes.default(60), // most classes are an hour
+});
+
+// Not createClassBody.partial(): Zod applies defaults even to optional fields,
+// so a PATCH of just { title } would reset durationMinutes to 60.
+export const updateClassBody = z
+  .object(classFields)
+  .partial()
+  .refine((changes) => Object.keys(changes).length > 0, 'Send at least one field to change');
+
+export const listClassesQuery = z.object({
+  from: dateTime.optional(), // when missing, the service uses "now"
+  to: dateTime.optional(),
+  instructorId: z.coerce.number().int().positive().optional(),
+  q: z.string().trim().min(1).optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(50).default(20),
+});
+</script>
+<script type="text/plain" class="code" data-file="src/schemas/bookings.schema.js">
+import { z } from 'zod';
+
+export const bookingIdParams = z.object({
+  id: z.coerce.number().int().positive(),
+});
+
+export const myBookingsQuery = z.object({
+  when: z.enum(['upcoming', 'past']).default('upcoming'),
+});
+</script>
+
+  <h3>Services</h3>
+<script type="text/plain" class="code" data-file="src/services/classes.service.js">
+// ------------------------------------------------------------
+// src/services/classes.service.js — the schedule's data and rules.
+// ------------------------------------------------------------
+import { db } from '../db/database.js';
+import { HttpError } from '../utils/httpError.js';
+
+const nowIso = () => new Date().toISOString();
+
+// Database row -> API object. endsAt, booked and spotsLeft are computed,
+// never stored, so they can't drift out of date.
+function toClass(row) {
+  if (!row) return null;
+  const endsAt = new Date(Date.parse(row.starts_at) + row.duration_minutes * 60_000).toISOString();
+  return {
+    id: row.id,
+    title: row.title,
+    startsAt: row.starts_at,
+    endsAt,
+    durationMinutes: row.duration_minutes,
+    capacity: row.capacity,
+    booked: row.booked,
+    spotsLeft: row.capacity - row.booked,
+    instructor: { id: row.instructor_id, name: row.instructor_name },
+  };
+}
+
+// Every read of a class goes through this one SELECT, so every response
+// has the same shape.
+const SELECT_CLASS = `
+  SELECT c.*, u.name AS instructor_name,
+         (SELECT COUNT(*) FROM bookings b WHERE b.class_id = c.id) AS booked
+  FROM classes c
+  JOIN users u ON u.id = c.instructor_id
+`;
+
+const statements = {
+  getById: db.prepare(`${SELECT_CLASS} WHERE c.id = ?`),
+  insert: db.prepare(
+    'INSERT INTO classes (title, instructor_id, starts_at, duration_minutes, capacity) VALUES (?, ?, ?, ?, ?)',
+  ),
+  remove: db.prepare('DELETE FROM classes WHERE id = ?'),
+  attendees: db.prepare(`
+    SELECT b.id AS booking_id, b.created_at, u.id, u.name, u.email
+    FROM bookings b
+    JOIN users u ON u.id = b.user_id
+    WHERE b.class_id = ?
+    ORDER BY b.created_at, b.id
+  `),
+};
+
+export function list({ from, to, instructorId, q, page, pageSize }) {
+  // Upcoming only, unless the client asks for another starting point.
+  const conditions = ['c.starts_at >= ?'];
+  const params = [from ?? nowIso()];
+
+  if (to) {
+    conditions.push('c.starts_at < ?');
+    params.push(to);
+  }
+  if (instructorId) {
+    conditions.push('c.instructor_id = ?');
+    params.push(instructorId);
+  }
+  if (q) {
+    conditions.push('c.title LIKE ?');
+    params.push(`%${q}%`);
+  }
+  const where = `WHERE ${conditions.join(' AND ')}`;
+
+  const { total } = db.prepare(`SELECT COUNT(*) AS total FROM classes c ${where}`).get(...params);
+  const rows = db
+    .prepare(`${SELECT_CLASS} ${where} ORDER BY c.starts_at, c.id LIMIT ? OFFSET ?`)
+    .all(...params, pageSize, (page - 1) * pageSize);
+
+  return { items: rows.map(toClass), total };
+}
+
+export function getById(id) {
+  return toClass(statements.getById.get(id));
+}
+
+export function create({ title, startsAt, durationMinutes, capacity }, instructorId) {
+  const { lastInsertRowid } = statements.insert.run(title, instructorId, startsAt, durationMinutes, capacity);
+  return getById(Number(lastInsertRowid));
+}
+
+// API field name -> column name. Only these can ever appear in the SQL.
+const UPDATABLE_COLUMNS = {
+  title: 'title',
+  startsAt: 'starts_at',
+  durationMinutes: 'duration_minutes',
+  capacity: 'capacity',
+};
+
+export function update(id, changes) {
+  const current = getById(id);
+
+  if (current.startsAt <= nowIso()) {
+    throw new HttpError(409, 'This class has already started, so it can no longer be changed');
+  }
+  if (changes.capacity !== undefined && changes.capacity < current.booked) {
+    throw new HttpError(409, `${current.booked} spots are already booked, so capacity cannot go below that`);
+  }
+
+  const keys = Object.keys(changes);
+  const setClause = keys.map((key) => `${UPDATABLE_COLUMNS[key]} = ?`).join(', ');
+  db.prepare(`UPDATE classes SET ${setClause} WHERE id = ?`).run(...keys.map((key) => changes[key]), id);
+  return getById(id);
+}
+
+export function remove(id) {
+  statements.remove.run(id); // ON DELETE CASCADE removes its bookings
+}
+
+export function attendees(classId) {
+  return statements.attendees.all(classId).map((row) => ({
+    bookingId: row.booking_id,
+    bookedAt: row.created_at,
+    user: { id: row.id, name: row.name, email: row.email },
+  }));
+}
+</script>
+<script type="text/plain" class="code" data-file="src/services/bookings.service.js">
+// ------------------------------------------------------------
+// src/services/bookings.service.js — who holds a spot in which class.
+// ------------------------------------------------------------
+import { db } from '../db/database.js';
+import { HttpError } from '../utils/httpError.js';
+
+export const CANCEL_CUTOFF_HOURS = 2;
+const nowIso = () => new Date().toISOString();
+
+function toBooking(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    bookedAt: row.created_at,
+    userId: row.user_id,
+    class: { id: row.class_id, title: row.title, startsAt: row.starts_at, durationMinutes: row.duration_minutes },
+  };
+}
+
+const SELECT_BOOKING = `
+  SELECT b.*, c.title, c.starts_at, c.duration_minutes
+  FROM bookings b
+  JOIN classes c ON c.id = b.class_id
+`;
+
+const statements = {
+  getById: db.prepare(`${SELECT_BOOKING} WHERE b.id = ?`),
+  classStart: db.prepare('SELECT starts_at FROM classes WHERE id = ?'),
+  existing: db.prepare('SELECT id FROM bookings WHERE class_id = ? AND user_id = ?'),
+  // The atomic "insert only if there's room" from the race conditions section.
+  insertIfSpace: db.prepare(`
+    INSERT INTO bookings (class_id, user_id)
+    SELECT c.id, ? FROM classes c
+    WHERE c.id = ?
+      AND (SELECT COUNT(*) FROM bookings b WHERE b.class_id = c.id) < c.capacity
+  `),
+  upcomingFor: db.prepare(`${SELECT_BOOKING} WHERE b.user_id = ? AND c.starts_at >= ? ORDER BY c.starts_at, b.id`),
+  pastFor: db.prepare(`${SELECT_BOOKING} WHERE b.user_id = ? AND c.starts_at < ? ORDER BY c.starts_at DESC, b.id DESC`),
+  remove: db.prepare('DELETE FROM bookings WHERE id = ?'),
+};
+
+const isUniqueViolation = (err) => err.code === 'ERR_SQLITE_ERROR' && err.errcode === 2067;
+
+export function getById(id) {
+  return toBooking(statements.getById.get(id));
+}
+
+export function book(classId, userId) {
+  const cls = statements.classStart.get(classId);
+  if (!cls) throw new HttpError(404, `No class with id ${classId}`);
+  if (cls.starts_at <= nowIso()) throw new HttpError(409, 'This class has already started');
+
+  // A friendly early check. It's NOT what guarantees the rule: the UNIQUE
+  // constraint is, which is why the insert below still catches 2067.
+  if (statements.existing.get(classId, userId)) {
+    throw new HttpError(409, 'You have already booked this class');
+  }
+
+  let result;
+  try {
+    result = statements.insertIfSpace.run(userId, classId);
+  } catch (err) {
+    if (isUniqueViolation(err)) throw new HttpError(409, 'You have already booked this class');
+    throw err;
+  }
+  if (result.changes === 0) throw new HttpError(409, 'This class is full');
+
+  return getById(Number(result.lastInsertRowid));
+}
+
+export function listFor(userId, when) {
+  const statement = when === 'past' ? statements.pastFor : statements.upcomingFor;
+  return statement.all(userId, nowIso()).map(toBooking);
+}
+
+export function cancel(booking, { ignoreCutoff = false } = {}) {
+  const cutoff = Date.parse(booking.class.startsAt) - CANCEL_CUTOFF_HOURS * 60 * 60 * 1000;
+  if (!ignoreCutoff && Date.now() > cutoff) {
+    throw new HttpError(409, `Bookings can only be cancelled up to ${CANCEL_CUTOFF_HOURS} hours before the class starts`);
+  }
+  statements.remove.run(booking.id);
+}
+</script>
+
+  <h3>Controllers</h3>
+<script type="text/plain" class="code" data-file="src/controllers/classes.controller.js">
+import * as classesService from '../services/classes.service.js';
+import { HttpError } from '../utils/httpError.js';
+
+function loadClass(id) {
+  const cls = classesService.getById(id);
+  if (!cls) throw new HttpError(404, `No class with id ${id}`);
+  return cls;
+}
+
+// Permission depends on the class's data, so it's checked here, after loading.
+function assertCanManage(user, cls) {
+  if (user.role === 'admin' || cls.instructor.id === user.id) return;
+  throw new HttpError(403, "Only this class's instructor or an admin can do that");
+}
+
+// GET /api/classes
+export function list(req, res) {
+  const { page, pageSize } = req.validated.query;
+  const { items, total } = classesService.list(req.validated.query);
+  res.json({
+    count: items.length,
+    data: items,
+    meta: { page, pageSize, total, totalPages: Math.ceil(total / pageSize) },
+  });
+}
+
+// GET /api/classes/:id
+export function getOne(req, res) {
+  res.json(loadClass(req.validated.params.id));
+}
+
+// POST /api/classes: the caller becomes the class's instructor.
+export function create(req, res) {
+  const cls = classesService.create(req.validated.body, req.user.id);
+  res.status(201).location(`/api/classes/${cls.id}`).json(cls);
+}
+
+// PATCH /api/classes/:id
+export function update(req, res) {
+  const cls = loadClass(req.validated.params.id);
+  assertCanManage(req.user, cls);
+  res.json(classesService.update(cls.id, req.validated.body));
+}
+
+// DELETE /api/classes/:id
+export function remove(req, res) {
+  const cls = loadClass(req.validated.params.id);
+  assertCanManage(req.user, cls);
+  classesService.remove(cls.id);
+  res.status(204).end();
+}
+
+// GET /api/classes/:id/bookings: the attendee list.
+export function attendees(req, res) {
+  const cls = loadClass(req.validated.params.id);
+  assertCanManage(req.user, cls);
+  const data = classesService.attendees(cls.id);
+  res.json({ count: data.length, data });
+}
+</script>
+<script type="text/plain" class="code" data-file="src/controllers/bookings.controller.js">
+import * as bookingsService from '../services/bookings.service.js';
+import { HttpError } from '../utils/httpError.js';
+
+// Load a booking the caller may see. Someone else's booking gets exactly the
+// same 404 as a missing one, so booking ids can't be used to snoop.
+function loadVisibleBooking(req) {
+  const { id } = req.validated.params;
+  const booking = bookingsService.getById(id);
+  if (!booking || (booking.userId !== req.user.id && req.user.role !== 'admin')) {
+    throw new HttpError(404, `No booking with id ${id}`);
+  }
+  return booking;
+}
+
+// POST /api/classes/:id/bookings
+export function create(req, res) {
+  const booking = bookingsService.book(req.validated.params.id, req.user.id);
+  res.status(201).location(`/api/bookings/${booking.id}`).json(booking);
+}
+
+// GET /api/bookings?when=upcoming|past
+export function listMine(req, res) {
+  const data = bookingsService.listFor(req.user.id, req.validated.query.when);
+  res.json({ count: data.length, data });
+}
+
+// GET /api/bookings/:id
+export function getOne(req, res) {
+  res.json(loadVisibleBooking(req));
+}
+
+// DELETE /api/bookings/:id
+export function cancel(req, res) {
+  const booking = loadVisibleBooking(req);
+  // Admins may cancel at any time, e.g. when a member phones in sick.
+  bookingsService.cancel(booking, { ignoreCutoff: req.user.role === 'admin' });
+  res.status(204).end();
+}
+</script>
+
+  <h3>Routes and app</h3>
+<script type="text/plain" class="code" data-file="src/routes/classes.routes.js">
+import { Router } from 'express';
+import * as classes from '../controllers/classes.controller.js';
+import * as bookings from '../controllers/bookings.controller.js';
+import { requireAuth, requireRole } from '../middleware/auth.js';
+import { validate } from '../middleware/validate.js';
+import { classIdParams, createClassBody, updateClassBody, listClassesQuery } from '../schemas/classes.schema.js';
+
+export const classesRouter = Router();
+
+// Express accepts an array of middleware anywhere it accepts one.
+const staffOnly = [requireAuth, requireRole('instructor', 'admin')];
+
+classesRouter.get('/', validate({ query: listClassesQuery }), classes.list);
+classesRouter.get('/:id', validate({ params: classIdParams }), classes.getOne);
+classesRouter.post('/', staffOnly, validate({ body: createClassBody }), classes.create);
+classesRouter.patch('/:id', staffOnly, validate({ params: classIdParams, body: updateClassBody }), classes.update);
+classesRouter.delete('/:id', staffOnly, validate({ params: classIdParams }), classes.remove);
+
+// Nested resource: the bookings OF a class.
+classesRouter.get('/:id/bookings', staffOnly, validate({ params: classIdParams }), classes.attendees);
+classesRouter.post('/:id/bookings', requireAuth, validate({ params: classIdParams }), bookings.create);
+</script>
+<script type="text/plain" class="code" data-file="src/routes/bookings.routes.js">
+import { Router } from 'express';
+import * as bookings from '../controllers/bookings.controller.js';
+import { requireAuth } from '../middleware/auth.js';
+import { validate } from '../middleware/validate.js';
+import { bookingIdParams, myBookingsQuery } from '../schemas/bookings.schema.js';
+
+export const bookingsRouter = Router();
+
+// Every route in this router needs a login. Because the router is mounted
+// at /api/bookings, this guard only runs for those URLs.
+bookingsRouter.use(requireAuth);
+
+bookingsRouter.get('/', validate({ query: myBookingsQuery }), bookings.listMine);
+bookingsRouter.get('/:id', validate({ params: bookingIdParams }), bookings.getOne);
+bookingsRouter.delete('/:id', validate({ params: bookingIdParams }), bookings.cancel);
+</script>
+<script type="text/plain" class="code" data-file="src/app.js">
+// ------------------------------------------------------------
+// src/app.js — the same pipeline as the bookshelf (lesson 9),
+// with the classes and bookings routers instead of books.
+// ------------------------------------------------------------
+import express from 'express';
+import helmet from 'helmet';
+import cors from 'cors';
+import { config } from './config.js';
+import { db } from './db/database.js';
+import { requestId } from './middleware/requestId.js';
+import { logger } from './middleware/logger.js';
+import { apiLimiter } from './middleware/rateLimits.js';
+import { notFound } from './middleware/notFound.js';
+import { errorHandler } from './middleware/errorHandler.js';
+import { authRouter } from './routes/auth.routes.js';
+import { usersRouter } from './routes/users.routes.js';
+import { classesRouter } from './routes/classes.routes.js';
+import { bookingsRouter } from './routes/bookings.routes.js';
+
+export const app = express();
+
+app.set('trust proxy', config.trustProxy);
+app.use(requestId);
+app.use(logger);
+app.use(helmet());
+app.use(cors({ origin: config.corsOrigins }));
+app.use(express.json({ limit: '20kb' }));
+
+app.get('/health', (req, res) => {
+  try {
+    db.prepare('SELECT 1').get();
+    res.json({ status: 'ok', uptimeSeconds: Math.round(process.uptime()) });
+  } catch {
+    res.status(503).json({ status: 'unavailable' });
+  }
+});
+
+app.use('/api', apiLimiter);
+app.use('/api/auth', authRouter);
+app.use('/api/users', usersRouter);
+app.use('/api/classes', classesRouter);
+app.use('/api/bookings', bookingsRouter);
+
+app.use(notFound);
+app.use(errorHandler);
+</script>
+
+  <h3>Tests</h3>
+<script type="text/plain" class="code" data-file="tests/classes.test.js">
+import { describe, it, before } from 'node:test';
+import assert from 'node:assert/strict';
+import request from 'supertest';
+import { app } from '../src/app.js';
+import { createUser, createClass, hoursFromNow, moveClass, book } from './helpers.js';
+
+describe('scheduling classes', () => {
+  let member, instructor;
+
+  before(async () => {
+    member = await createUser();
+    instructor = await createUser({ role: 'instructor' });
+  });
+
+  it('lets an instructor schedule a class, stored in UTC', async () => {
+    const res = await request(app)
+      .post('/api/classes')
+      .set(instructor.auth)
+      .send({ title: 'Sunrise yoga', startsAt: '2099-06-01T07:00:00+02:00', capacity: 12 });
+
+    assert.equal(res.status, 201);
+    assert.equal(res.headers.location, `/api/classes/${res.body.id}`);
+    assert.equal(res.body.startsAt, '2099-06-01T05:00:00.000Z'); // 07:00 at +02:00 is 05:00 UTC
+    assert.equal(res.body.endsAt, '2099-06-01T06:00:00.000Z');   // the default 60 minutes
+    assert.equal(res.body.spotsLeft, 12);
+    assert.deepEqual(res.body.instructor, { id: instructor.id, name: instructor.name });
+  });
+
+  it('is for instructors and admins only', async () => {
+    const body = { title: 'Nope', startsAt: hoursFromNow(24), capacity: 5 };
+    await request(app).post('/api/classes').send(body).expect(401);
+    await request(app).post('/api/classes').set(member.auth).send(body).expect(403);
+  });
+
+  it('rejects past times, times without a zone, and out-of-range numbers', async () => {
+    const res = await request(app)
+      .post('/api/classes')
+      .set(instructor.auth)
+      .send({ title: 'Bad', startsAt: hoursFromNow(-1), capacity: 0, durationMinutes: 500 });
+    assert.equal(res.status, 400);
+    assert.deepEqual(res.body.error.details.map((d) => d.path).sort(), ['capacity', 'durationMinutes', 'startsAt']);
+
+    await request(app)
+      .post('/api/classes')
+      .set(instructor.auth)
+      .send({ title: 'No zone', startsAt: '2099-06-01T07:00:00', capacity: 5 })
+      .expect(400);
+  });
+});
+
+describe('the public schedule', () => {
+  let instructor, early, late;
+
+  before(async () => {
+    instructor = await createUser({ role: 'instructor' });
+    const member = await createUser();
+    late = await createClass(instructor, { title: 'Late spin', startsAt: hoursFromNow(30) });
+    early = await createClass(instructor, { title: 'Early spin', startsAt: hoursFromNow(5), capacity: 3 });
+    const finished = await createClass(instructor, { title: 'Yesterday' });
+    moveClass(finished.id, hoursFromNow(-24));
+    await book(member, early.id);
+  });
+
+  it('shows upcoming classes only, soonest first, with spots left', async () => {
+    const res = await request(app).get(`/api/classes?instructorId=${instructor.id}`);
+
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.body.data.map((c) => c.title), ['Early spin', 'Late spin']);
+    assert.equal(res.body.data[0].booked, 1);
+    assert.equal(res.body.data[0].spotsLeft, 2);
+    assert.equal(res.body.meta.total, 2);
+  });
+
+  it('filters by a time window', async () => {
+    const res = await request(app).get(`/api/classes?instructorId=${instructor.id}&to=${hoursFromNow(10)}`);
+    assert.deepEqual(res.body.data.map((c) => c.id), [early.id]);
+  });
+
+  it('pages through results', async () => {
+    const res = await request(app).get(`/api/classes?instructorId=${instructor.id}&pageSize=1&page=2`);
+    assert.deepEqual(res.body.data.map((c) => c.id), [late.id]);
+    assert.deepEqual(res.body.meta, { page: 2, pageSize: 1, total: 2, totalPages: 2 });
+  });
+
+  it('rejects a malformed date filter', async () => {
+    await request(app).get('/api/classes?from=next-tuesday').expect(400);
+  });
+});
+
+describe('changing and cancelling classes', () => {
+  let owner, otherInstructor, admin, member;
+
+  before(async () => {
+    owner = await createUser({ role: 'instructor' });
+    otherInstructor = await createUser({ role: 'instructor' });
+    admin = await createUser({ role: 'admin' });
+    member = await createUser();
+  });
+
+  it("lets only the class's own instructor or an admin change it", async () => {
+    const cls = await createClass(owner);
+    await request(app).patch(`/api/classes/${cls.id}`).set(otherInstructor.auth).send({ title: 'Mine now' }).expect(403);
+    await request(app).patch(`/api/classes/${cls.id}`).set(owner.auth).send({ title: 'Renamed' }).expect(200);
+    await request(app).patch(`/api/classes/${cls.id}`).set(admin.auth).send({ capacity: 20 }).expect(200);
+  });
+
+  it('changes only the fields that were sent', async () => {
+    const cls = await createClass(owner, { durationMinutes: 90 });
+    const res = await request(app).patch(`/api/classes/${cls.id}`).set(owner.auth).send({ title: 'Long yoga' });
+    assert.equal(res.body.title, 'Long yoga');
+    assert.equal(res.body.durationMinutes, 90); // not reset to the default 60
+  });
+
+  it('will not lower capacity below the spots already booked', async () => {
+    const cls = await createClass(owner, { capacity: 5 });
+    await book(member, cls.id);
+    await book(otherInstructor, cls.id); // instructors can take classes too
+    await request(app).patch(`/api/classes/${cls.id}`).set(owner.auth).send({ capacity: 1 }).expect(409);
+  });
+
+  it('will not change a class that has started', async () => {
+    const cls = await createClass(owner);
+    moveClass(cls.id, hoursFromNow(-0.5));
+    await request(app).patch(`/api/classes/${cls.id}`).set(owner.auth).send({ title: 'Too late' }).expect(409);
+  });
+
+  it("shows the attendee list to the class's instructor only", async () => {
+    const cls = await createClass(owner);
+    await book(member, cls.id);
+
+    await request(app).get(`/api/classes/${cls.id}/bookings`).set(member.auth).expect(403);
+    await request(app).get(`/api/classes/${cls.id}/bookings`).set(otherInstructor.auth).expect(403);
+    const res = await request(app).get(`/api/classes/${cls.id}/bookings`).set(owner.auth).expect(200);
+    assert.equal(res.body.count, 1);
+    assert.equal(res.body.data[0].user.email, member.email);
+  });
+
+  it('deletes a class together with its bookings', async () => {
+    const cls = await createClass(owner);
+    await book(member, cls.id);
+
+    await request(app).delete(`/api/classes/${cls.id}`).set(owner.auth).expect(204);
+    await request(app).get(`/api/classes/${cls.id}`).expect(404);
+    const mine = await request(app).get('/api/bookings').set(member.auth);
+    assert.ok(mine.body.data.every((b) => b.class.id !== cls.id));
+  });
+});
+</script>
+<script type="text/plain" class="code" data-file="tests/bookings.test.js">
+import { describe, it, before } from 'node:test';
+import assert from 'node:assert/strict';
+import request from 'supertest';
+import { app } from '../src/app.js';
+import { createUser, createClass, hoursFromNow, moveClass, book } from './helpers.js';
+
+describe('booking a spot', () => {
+  let instructor, ana, ben;
+
+  before(async () => {
+    instructor = await createUser({ role: 'instructor' });
+    ana = await createUser();
+    ben = await createUser();
+  });
+
+  it('books a spot and points to the new booking', async () => {
+    const cls = await createClass(instructor);
+    const res = await book(ana, cls.id);
+
+    assert.equal(res.status, 201);
+    assert.equal(res.headers.location, `/api/bookings/${res.body.id}`);
+    assert.equal(res.body.class.id, cls.id);
+
+    const after = await request(app).get(`/api/classes/${cls.id}`);
+    assert.equal(after.body.spotsLeft, cls.capacity - 1);
+  });
+
+  it('refuses a second booking by the same person', async () => {
+    const cls = await createClass(instructor);
+    await book(ana, cls.id);
+    assert.equal((await book(ana, cls.id)).status, 409);
+  });
+
+  it('refuses when the class is full', async () => {
+    const cls = await createClass(instructor, { capacity: 1 });
+    assert.equal((await book(ana, cls.id)).status, 201);
+
+    const res = await book(ben, cls.id);
+    assert.equal(res.status, 409);
+    assert.match(res.body.error.message, /full/);
+  });
+
+  it('refuses once the class has started', async () => {
+    const cls = await createClass(instructor);
+    moveClass(cls.id, hoursFromNow(-0.1));
+    assert.equal((await book(ana, cls.id)).status, 409);
+  });
+
+  it('needs a login and an existing class', async () => {
+    const cls = await createClass(instructor);
+    await request(app).post(`/api/classes/${cls.id}/bookings`).expect(401);
+    assert.equal((await book(ana, 999999)).status, 404);
+  });
+
+  it('never overbooks, even when everyone books at once', async () => {
+    const cls = await createClass(instructor, { capacity: 3 });
+    const members = [];
+    for (let i = 0; i < 10; i++) members.push(await createUser());
+
+    // Promise.all sends all ten requests without waiting for each other.
+    const results = await Promise.all(members.map((m) => book(m, cls.id)));
+    const statuses = results.map((r) => r.status);
+
+    assert.equal(statuses.filter((s) => s === 201).length, 3);
+    assert.equal(statuses.filter((s) => s === 409).length, 7);
+    const after = await request(app).get(`/api/classes/${cls.id}`);
+    assert.equal(after.body.spotsLeft, 0);
+  });
+});
+
+describe('my bookings and cancelling', () => {
+  let instructor, ana, ben, admin, soon, later, past;
+
+  before(async () => {
+    instructor = await createUser({ role: 'instructor' });
+    ana = await createUser();
+    ben = await createUser();
+    admin = await createUser({ role: 'admin' });
+
+    later = await createClass(instructor, { title: 'Later', startsAt: hoursFromNow(72) });
+    soon = await createClass(instructor, { title: 'Soon', startsAt: hoursFromNow(1) }); // inside the 2-hour cutoff
+    past = await createClass(instructor, { title: 'Past' });
+    for (const cls of [later, soon, past]) await book(ana, cls.id);
+    moveClass(past.id, hoursFromNow(-48));
+  });
+
+  it('lists my upcoming bookings, soonest first', async () => {
+    const res = await request(app).get('/api/bookings').set(ana.auth);
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.body.data.map((b) => b.class.title), ['Soon', 'Later']);
+  });
+
+  it('lists my past bookings with ?when=past', async () => {
+    const res = await request(app).get('/api/bookings?when=past').set(ana.auth);
+    assert.deepEqual(res.body.data.map((b) => b.class.title), ['Past']);
+  });
+
+  it('shows nobody else my bookings', async () => {
+    const mine = await request(app).get('/api/bookings').set(ana.auth);
+    const bookingId = mine.body.data[0].id;
+
+    const theirs = await request(app).get('/api/bookings').set(ben.auth);
+    assert.equal(theirs.body.count, 0);
+    await request(app).get(`/api/bookings/${bookingId}`).set(ben.auth).expect(404);
+    await request(app).delete(`/api/bookings/${bookingId}`).set(ben.auth).expect(404);
+  });
+
+  it('lets me cancel in good time, which frees the spot', async () => {
+    const mine = await request(app).get('/api/bookings').set(ana.auth);
+    const booking = mine.body.data.find((b) => b.class.id === later.id);
+
+    await request(app).delete(`/api/bookings/${booking.id}`).set(ana.auth).expect(204);
+    const cls = await request(app).get(`/api/classes/${later.id}`);
+    assert.equal(cls.body.booked, 0);
+  });
+
+  it('refuses a late cancellation, unless an admin does it', async () => {
+    const mine = await request(app).get('/api/bookings').set(ana.auth);
+    const booking = mine.body.data.find((b) => b.class.id === soon.id);
+
+    await request(app).delete(`/api/bookings/${booking.id}`).set(ana.auth).expect(409);
+    await request(app).delete(`/api/bookings/${booking.id}`).set(admin.auth).expect(204);
+  });
+});
+</script>
+
+  <h3>Try the finished API by hand</h3>
+  <p>With <code>npm run dev</code> running, open a second terminal in <code>studio-api</code>:</p>
+<div class="tabs">
+<script type="text/plain" class="code" data-lang="ps" data-tab="PowerShell">
+$api = 'http://localhost:3000/api'
+
+# 1. Two accounts. Each response is { user, token }.
+$ana = Invoke-RestMethod -Method Post "$api/auth/register" -ContentType 'application/json' `
+  -Body '{"email":"ana@example.com","name":"Ana","password":"correct horse battery"}'
+$ben = Invoke-RestMethod -Method Post "$api/auth/register" -ContentType 'application/json' `
+  -Body '{"email":"ben@example.com","name":"Ben","password":"staple gun parade"}'
+
+# 2. Make Ana an instructor. Her existing token keeps working with the new
+#    role, because requireAuth reloads the user on every request (lesson 8).
+npm run set-role -- ana@example.com instructor
+
+# 3. Ana schedules a class for tomorrow at 18:00 local time.
+#    ToString('o') includes your UTC offset, e.g. 2026-12-05T18:00:00.0000000+01:00
+$startsAt = (Get-Date).Date.AddDays(1).AddHours(18).ToString('o')
+$class = Invoke-RestMethod -Method Post "$api/classes" -ContentType 'application/json' `
+  -Headers @{ Authorization = "Bearer $($ana.token)" } `
+  -Body (@{ title = 'Evening spin'; startsAt = $startsAt; capacity = 2 } | ConvertTo-Json)
+$class                          # startsAt and endsAt come back in UTC
+"Starts at {0} local time" -f $class.startsAt.ToLocalTime()   # UTC to local is the client's job
+
+# 4. Ben books a spot, then tries again (409: already booked)
+Invoke-RestMethod -Method Post "$api/classes/$($class.id)/bookings" -Headers @{ Authorization = "Bearer $($ben.token)" }
+Invoke-RestMethod -Method Post "$api/classes/$($class.id)/bookings" -Headers @{ Authorization = "Bearer $($ben.token)" } -SkipHttpErrorCheck
+
+# 5. The schedule, and Ana's attendee list
+(Invoke-RestMethod "$api/classes").data | Format-Table id, title, startsAt, booked, spotsLeft
+(Invoke-RestMethod "$api/classes/$($class.id)/bookings" -Headers @{ Authorization = "Bearer $($ana.token)" }).data.user
+</script>
+<script type="text/plain" class="code" data-lang="sh" data-tab="curl">
+API=http://localhost:3000/api
+TOKEN='JSON.parse(require("fs").readFileSync(0)).token'
+
+# 1. Two accounts. node -pe pulls the token out of each response.
+ANA=$(curl -s -X POST $API/auth/register -H "Content-Type: application/json" \
+  -d '{"email":"ana@example.com","name":"Ana","password":"correct horse battery"}' | node -pe "$TOKEN")
+BEN=$(curl -s -X POST $API/auth/register -H "Content-Type: application/json" \
+  -d '{"email":"ben@example.com","name":"Ben","password":"staple gun parade"}' | node -pe "$TOKEN")
+
+# 2. Make Ana an instructor. Her existing token keeps working with the new
+#    role, because requireAuth reloads the user on every request (lesson 8).
+npm run set-role -- ana@example.com instructor
+
+# 3. Ana schedules a class starting 24 hours from now (in UTC, with Z)
+STARTS=$(node -pe "new Date(Date.now() + 24 * 3600 * 1000).toISOString()")
+CLASS=$(curl -s -X POST $API/classes -H "Authorization: Bearer $ANA" -H "Content-Type: application/json" \
+  -d "{\"title\":\"Evening spin\",\"startsAt\":\"$STARTS\",\"capacity\":2}" \
+  | node -pe 'JSON.parse(require("fs").readFileSync(0)).id')
+
+# 4. Ben books a spot, then tries again (409: already booked)
+curl -i -X POST $API/classes/$CLASS/bookings -H "Authorization: Bearer $BEN"
+curl -i -X POST $API/classes/$CLASS/bookings -H "Authorization: Bearer $BEN"
+
+# 5. The schedule, and Ana's attendee list
+curl -s $API/classes
+curl -s $API/classes/$CLASS/bookings -H "Authorization: Bearer $ANA"
+</script>
+</div>
+  </div></details>
+</section>
+
+<h2 data-short="Stretch goals">Stretch goals</h2>
+<p>Finished, and your tests are green? Each of these is a realistic next request from the gym owner. Write the tests first (lesson 10).</p>
+<ol class="steps">
+  <li><p><strong>Waitlist.</strong> When a class is full, <code>POST .../bookings</code> puts you on a waitlist (<code>202 Accepted</code>, with your position). When someone cancels, the first person waiting gets the spot automatically. Do the cancel and the promotion in one transaction.</p></li>
+  <li><p><strong>Promote users through the API.</strong> <code>PATCH /api/users/:id</code> with <code>{ "role": "instructor" }</code>, admins only. Stop admins from demoting themselves, so the gym can't end up with no admin.</p></li>
+  <li><p><strong>Recurring classes.</strong> <code>POST /api/classes</code> accepts <code>"repeatWeekly": 8</code> and creates eight classes in one transaction. Think about what "same time next week" means across a daylight-saving change.</p></li>
+  <li><p><strong>No double-booking yourself.</strong> Refuse a booking that overlaps in time with another class you've booked. You have <code>startsAt</code> and <code>endsAt</code>, so what's the SQL condition for two time ranges overlapping?</p></li>
+  <li><p><strong>Cursor pagination for "my past bookings"</strong>, which grows forever (lesson 9's scenario).</p></li>
+</ol>
+
+<h2 data-short="What's next">Where to go from here</h2>
+<p>You now know the core of backend API work, and those ideas carry over to any language or framework. Good next steps, roughly in order:</p>
+<div class="scroll"><table class="tbl">
+  <tr><th>Topic</th><th>Why it matters</th></tr>
+  <tr><td><strong>TypeScript</strong></td><td>Catches whole classes of bugs before you run anything. Zod schemas can produce TypeScript types directly with <code>z.infer</code>, so your validation and your types never disagree.</td></tr>
+  <tr><td><strong>PostgreSQL</strong>, with a query builder or ORM</td><td>The usual production database. Its drivers are asynchronous, so the race conditions from this lesson become very real. Learn transactions and row locking there.</td></tr>
+  <tr><td><strong>OpenAPI documentation</strong></td><td>A standard, machine-readable description of your API. Front-end teams can generate clients from it, and tools exist that generate it from Zod schemas.</td></tr>
+  <tr><td><strong>Deployment</strong></td><td>Containers (Docker), a hosting platform, HTTPS, environment variables in production, and running migrations as part of a release.</td></tr>
+  <tr><td><strong>Observability</strong></td><td>Structured JSON logs (for example with pino), metrics and error tracking, so you find problems before your users report them.</td></tr>
+  <tr><td><strong>Background jobs</strong></td><td>Sending emails, reminders ("your class starts in an hour") and other slow work outside the request, through a job queue.</td></tr>
+  <tr><td><strong>Other frameworks</strong></td><td>Fastify, NestJS, Hono, or another language's tools. Routing, middleware, validation, layers and status codes all work the same way; only the syntax changes.</td></tr>
+</table></div>
+
+<h2 data-short="Check yourself">Check yourself</h2>
+<details><summary>Why does the booking INSERT contain the capacity check, instead of counting first in JavaScript?</summary><div class="body"><p>Check-then-act in two steps leaves a gap in which another request can do the same check and both insert. A single <code>INSERT ... SELECT ... WHERE count &lt; capacity</code> is atomic: the database checks and writes as one step, so the rule holds however many requests arrive at once, and however many server processes you run.</p></div></details>
+<details><summary>Why reject "2026-12-10T18:00:00" when it looks perfectly clear?</summary><div class="body"><p>Without a time zone it isn't one moment: <code>new Date()</code> would read it in the server's local zone, so the stored time would depend on where the server happens to run. Asking the client for a zone removes the guess.</p></div></details>
+<details><summary>Ben asks for Ana's booking and gets 404, not 403. Why?</summary><div class="body"><p>A 403 would confirm that booking id exists, so someone could probe ids to learn how many bookings there are. The same 404 for "missing" and "not yours" reveals nothing.</p></div></details>
+<details><summary>Why is updateClassBody not just createClassBody.partial()?</summary><div class="body"><p>Zod applies <code>.default()</code> values even inside optional fields, so a PATCH without <code>durationMinutes</code> would set it back to 60. Building the update schema from fields without defaults means only the fields the client sent are changed.</p></div></details>
+<details><summary>An admin changes Ana's role with set-role. Why does her old token immediately carry the new role?</summary><div class="body"><p>The token only contains her user id (<code>sub</code>). <code>requireAuth</code> loads the user from the database on every request, so role changes, and deleted accounts, take effect straight away.</p></div></details>
+<details><summary>Where does each rule live: route, controller, service or database?</summary><div class="body"><p>Route: "must be logged in" and "must be staff" (they only need the token). Controller: "your own class, or admin" (needs the loaded class). Service: "not started", "capacity not below bookings", "2-hour cutoff" (business rules). Database: one spot per person, never over capacity, valid roles and ranges (the final guard).</p></div></details>
+
+<div class="tip"><b>You made it</b><p>Look back at where you started: <code>app.get('/', ...)</code> returning a string. You can now design an API from a brief, structure it in layers, validate everything that comes in, store it safely, protect it with authentication and permissions, make it production-ready, and prove that it works with tests. That's an intermediate backend developer. Build something of your own next, because that's where it really sticks.</p></div>
+
+<nav id="lesson-foot" aria-label="Lesson navigation"></nav>
+</article>
+</main>
+</div>
+<script src="assets/app.js"></script>
+</body>
+</html>
